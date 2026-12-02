@@ -468,6 +468,18 @@ class FinalMode(ttk.Frame):
                    command=self.run_reference_3d).pack(side="left", fill="x", expand=True)
         ttk.Button(buttons, text="Segmentar en 3D", style="Compact.TButton",
                    command=self.run_prediction_3d).pack(side="left", fill="x", expand=True, padx=(4, 0))
+        viewer_row = ttk.Frame(parent, style="Panel.TFrame")
+        viewer_row.pack(fill="x", pady=(6, 2))
+        ttk.Label(viewer_row, text="Caso", style="Body.TLabel").pack(side="left")
+        self.view3d_case = tk.StringVar()
+        self.view3d_combo = ttk.Combobox(viewer_row, textvariable=self.view3d_case, width=6,
+                                         postcommand=self.fill_view3d_cases)
+        self.view3d_combo.pack(side="left", padx=4)
+        self.view3d_prediction = tk.BooleanVar(value=True)
+        ttk.Checkbutton(viewer_row, text="con predicción", variable=self.view3d_prediction).pack(side="left")
+        self.view3d_button = ttk.Button(viewer_row, text="Ver en 3D interactivo", style="Compact.TButton",
+                                        command=self.open_view3d)
+        self.view3d_button.pack(side="right")
         ttk.Label(parent, text="Segmentación 3D vs referencia", style="Sub.TLabel").pack(anchor="w", pady=(8, 0))
         self.prediction_table = sortable_table(parent, (("case", "Caso", 42), ("dice", "Dice 3D", 55),
                                                         ("ref", "Vol. ref.", 58), ("pred", "Vol. pred.", 62),
@@ -561,6 +573,55 @@ class FinalMode(ttk.Frame):
         self.files_3d.load(output)
         self.done["Análisis 3D"] = True
         self.refresh_step_labels()
+
+    def fill_view3d_cases(self) -> None:
+        try:
+            cases = self.cases_for_3d(self.current_run())
+        except (OSError, ValueError, KeyError):
+            cases = []
+        self.view3d_combo.configure(values=[f"{case:03d}" for case in cases])
+
+    def open_view3d(self) -> None:
+        """Compute the meshes of one case in a background thread, then open the rotatable window."""
+        import threading
+        from psib_gui.view3d import Surface3DWindow, case_meshes
+        try:
+            case = int(self.view3d_case.get())
+        except ValueError:
+            messagebox.showinfo("Vista 3D", "Elegí o escribí un número de caso.")
+            return
+        run = self.current_run() if self.view3d_prediction.get() else None
+        if self.view3d_prediction.get() and run is None:
+            messagebox.showinfo("Vista 3D", "Para ver la predicción hace falta una corrida 2D (paso 3). "
+                                "Destildá «con predicción» para ver solo la referencia.")
+            return
+        state: dict = {}
+        self.view3d_button.state(["disabled"])
+        self.app.set_status(f"Preparando la vista 3D del caso {case:03d}…", "running")
+
+        def work() -> None:
+            try:
+                state["result"] = case_meshes(case, Path(self.cfg["data_dir"]), run,
+                                              progress=lambda text: state.__setitem__("progress", text))
+            except Exception as exc:  # noqa: BLE001 - reported in the GUI
+                state["error"] = exc
+
+        def check() -> None:
+            if "result" not in state and "error" not in state:
+                if "progress" in state:
+                    self.app.set_status(state["progress"], "running")
+                self.after(200, check)
+                return
+            self.view3d_button.state(["!disabled"])
+            if "error" in state:
+                self.app.set_status("No se pudo armar la vista 3D", "error")
+                messagebox.showerror("Vista 3D", str(state["error"]))
+                return
+            self.app.set_status(f"Vista 3D del caso {case:03d} lista", "success")
+            Surface3DWindow(self.winfo_toplevel(), state["result"])
+
+        threading.Thread(target=work, daemon=True).start()
+        self.after(200, check)
 
     def show_surface(self, _event=None) -> None:
         selected = self.reference_table.selection()
