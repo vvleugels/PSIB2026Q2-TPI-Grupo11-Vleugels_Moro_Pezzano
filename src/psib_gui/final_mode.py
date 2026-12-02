@@ -210,7 +210,8 @@ class FinalMode(ttk.Frame):
                 cases = len({row["case_id"] for row in rows})
                 self.selection_text.set(f"Selección lista: {cases} casos, {len(rows)} cortes "
                                         f"({path.name}). Se muestra a la derecha.")
-                self.viewer.show(results.csv_preview_image(path, max_rows=40), "Cortes seleccionados")
+                header, table_rows, total = results.read_table(path)
+                self.viewer.show_table(header, table_rows, "Casos y cortes seleccionados", f"{path.name} · {total} filas")
                 self.done["Casos"] = True
                 self.refresh_step_labels()
         self.app.start_task(Task("selection", "Generando la selección de cortes…",

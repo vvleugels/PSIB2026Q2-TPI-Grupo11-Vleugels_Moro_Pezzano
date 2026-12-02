@@ -166,6 +166,10 @@ class ResultsTests(unittest.TestCase):
             path.write_text("a,b\n1,2\n", encoding="utf-8")
             self.assertGreater(results.csv_preview_image(path).width, 100)
             self.assertEqual(results.result_files(Path(directory)), [path])
+            path.write_text("a,b\n1,0.22506234413965087\n2,x\n", encoding="utf-8")
+            self.assertEqual(results.read_table(path, max_rows=1), (["a", "b"], [["1", "0.2251"]], 2))
+            self.assertEqual(results.table_label(Path(directory) / "sub" / "configurations.csv", Path(directory)),
+                             "Configuración (sub)")
 
     def test_catalog_groups_figures_by_case_and_slice(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -177,7 +181,7 @@ class ResultsTests(unittest.TestCase):
                 (root / name).parent.mkdir(parents=True, exist_ok=True)
                 (root / name).write_bytes(b"x")
             catalog = results.result_catalog(root)
-            self.assertEqual([label for label, _ in catalog.tables], ["summary.csv"])
+            self.assertEqual([label for label, _ in catalog.tables], ["Resumen"])
             self.assertEqual(catalog.groups(), [results.GENERAL, "Caso 003", "Caso 010"])
             self.assertEqual([entry.item for entry in catalog.items("Caso 003")],
                              ["corte 045", "corte 045 (cfg_001)", "corte 120"])

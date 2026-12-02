@@ -53,6 +53,47 @@ def result_files(folder: Path | None, recursive: bool = True) -> list[Path]:
 
 GENERAL = "Generales"
 
+# Names shown in the GUI for the CSV files the scripts write (unknown files get a cleaned-up stem).
+TABLE_NAMES = {
+    "configurations": "Configuración",
+    "summary": "Resumen",
+    "selected_cases_slices": "Casos y cortes seleccionados",
+    "metrics_per_case": "Métricas por caso",
+    "metrics_per_slice": "Métricas por corte",
+    "case_summary": "Resumen por caso",
+    "edge_metrics_summary": "Bordes · resumen",
+    "edge_metrics_per_case": "Bordes · por caso",
+    "edge_metrics_per_slice": "Bordes · por corte",
+    "lesion_size_metrics": "Métricas por tamaño de lesión",
+    "per_case": "Resultados por caso",
+    "per_slice": "Resultados por corte",
+    "morphology_3d_per_case": "Referencia 3D · por caso",
+    "morphology_3d_per_lesion": "Referencia 3D · por lesión",
+    "morphology_3d_prediction_per_case": "Segmentación 3D · por caso",
+    "morphology_3d_prediction_per_lesion": "Segmentación 3D · componentes",
+    "morphology_3d_prediction_lesions": "Segmentación 3D · lesiones emparejadas",
+    "morphology_3d_prediction_by_size": "Segmentación 3D · por tamaño",
+    "false_positive_components": "Falsos positivos 3D",
+    "tumor_geometry": "Geometría del tumor",
+    "texture_summary": "Textura · resumen",
+    "texture_per_region": "Textura · por región",
+    "texture_per_case": "Textura · por caso",
+    "texture_difference_summary": "Textura · diferencias (resumen)",
+    "texture_case_differences": "Textura · diferencias por caso",
+    "texture_levels_sensitivity": "Textura · sensibilidad a niveles de gris",
+    "dataset_inventory": "Inventario del dataset",
+    "dataset_context_table": "Contexto del dataset",
+    "candidate_pool": "Casos candidatos",
+}
+
+
+def table_label(path: Path, folder: Path) -> str:
+    """Readable name of a CSV, with its sub-folder in parentheses when it is not at the top."""
+    stem = path.stem.lower()
+    name = TABLE_NAMES.get(stem) or stem.replace("_", " ").capitalize()
+    parents = path.relative_to(folder).parts[:-1]
+    return f"{name} ({'/'.join(parents)})" if parents else name
+
 
 @dataclass(frozen=True)
 class FigureEntry:
@@ -101,7 +142,13 @@ def result_catalog(folder: Path | None) -> ResultCatalog:
     if not files:
         return ResultCatalog([], [])
     folder = Path(folder)
-    tables = [(path.relative_to(folder).as_posix(), path) for path in files if path.suffix.lower() == ".csv"]
+    tables, used = [], set()
+    for path in (p for p in files if p.suffix.lower() == ".csv"):
+        label = table_label(path, folder)
+        if label in used:   # two files with the same readable name: fall back to the file path
+            label = f"{label} · {path.relative_to(folder).as_posix()}"
+        used.add(label)
+        tables.append((label, path))
     keyed = [_figure_entry(path, folder) for path in files if path.suffix.lower() in IMAGE_SUFFIXES]
     keyed.sort(key=lambda pair: pair[0])
     figures, seen = [], set()
@@ -113,6 +160,29 @@ def result_catalog(folder: Path | None) -> ResultCatalog:
         seen.add((entry.group, item))
         figures.append(entry)
     return ResultCatalog(tables, figures)
+
+
+def _short_number(text: str) -> str:
+    """Long decimals (0.22506234413965087) shown with 4 decimals; everything else unchanged."""
+    if "." not in text or len(text.split(".")[-1]) <= 4:
+        return text
+    try:
+        return f"{float(text):.4f}"
+    except ValueError:
+        return text
+
+
+def read_table(path: Path, max_rows: int = 5000) -> tuple[list[str], list[list[str]], int]:
+    """Header, first ``max_rows`` rows (long decimals shortened) and total row count of a CSV."""
+    with Path(path).open(newline="", encoding="utf-8-sig") as stream:
+        reader = csv.reader(stream)
+        header = next(reader, [])
+        rows, total = [], 0
+        for row in reader:
+            total += 1
+            if total <= max_rows:
+                rows.append([_short_number(value) for value in row])
+    return header, rows, total
 
 
 def read_rows(path: Path) -> list[dict]:

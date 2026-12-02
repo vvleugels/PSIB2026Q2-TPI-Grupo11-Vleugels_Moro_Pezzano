@@ -35,6 +35,21 @@ class ImageViewer(ttk.Frame):
         self.extra.pack(side="right", padx=8)
         self.canvas = tk.Canvas(self, background=DARK, highlightthickness=0, cursor="fleur")
         self.canvas.pack(fill="both", expand=True)
+        # CSV tables are shown in a real, scrollable table that replaces the canvas.
+        self.table_frame = ttk.Frame(self, style="Viewer.TFrame", padding=(10, 0, 10, 10))
+        self.table = ttk.Treeview(self.table_frame, show="headings")
+        y_scroll = ttk.Scrollbar(self.table_frame, orient="vertical", command=self.table.yview)
+        x_scroll = ttk.Scrollbar(self.table_frame, orient="horizontal", command=self.table.xview)
+        self.table.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set)
+        self.table.grid(row=0, column=0, sticky="nsew")
+        y_scroll.grid(row=0, column=1, sticky="ns")
+        x_scroll.grid(row=1, column=0, sticky="ew")
+        self.table_frame.rowconfigure(0, weight=1)
+        self.table_frame.columnconfigure(0, weight=1)
+        self.table_note = tk.StringVar(value="")
+        ttk.Label(self.table_frame, textvariable=self.table_note, style="ViewerTitle.TLabel").grid(
+            row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        self.table_shown = False
         self.canvas.bind("<Configure>", lambda _e: self.render() if self.fit or self.image is None else None)
         self.canvas.bind("<ButtonPress-1>", lambda e: self.canvas.scan_mark(e.x, e.y))
         self.canvas.bind("<B1-Motion>", lambda e: self.canvas.scan_dragto(e.x, e.y, gain=1))
@@ -43,8 +58,41 @@ class ImageViewer(ttk.Frame):
         self.canvas.bind("<Leave>", lambda _e: self.readout("") if self.readout else None)
 
     # -- content -------------------------------------------------------------------------
+    def _use_canvas(self) -> None:
+        if self.table_shown:
+            self.table_frame.pack_forget()
+            self.canvas.pack(fill="both", expand=True)
+            self.table_shown = False
+
+    def show_table(self, header: list[str], rows: list[list[str]], title: str = "", note: str = "") -> None:
+        """Show a table (CSV) with vertical and horizontal scrollbars instead of an image."""
+        from tkinter import font as tkfont
+        if not self.table_shown:
+            self.canvas.pack_forget()
+            self.table_frame.pack(fill="both", expand=True)
+            self.table_shown = True
+        self.image, self.lookup, self.message = None, None, ""
+        self.title.set(title)
+        self.table_note.set(note)
+        table = self.table
+        table.delete(*table.get_children())
+        columns = [f"c{index}" for index in range(len(header))]
+        table.configure(columns=columns, displaycolumns=columns)
+        measure = tkfont.nametofont("TkDefaultFont").measure
+        for index, (column, name) in enumerate(zip(columns, header)):
+            sample = [name] + [row[index] for row in rows[:200] if index < len(row)]
+            width = min(max(measure(str(text)) for text in sample) + 24, 320)
+            table.heading(column, text=name)
+            table.column(column, width=width, minwidth=40, anchor="center", stretch=False)
+        for position, row in enumerate(rows):
+            table.insert("", "end", values=row, tags=("odd",) if position % 2 else ())
+        table.tag_configure("odd", background="#EEF3F9")
+        table.yview_moveto(0)
+        table.xview_moveto(0)
+
     def show(self, image: Image.Image, title: str = "", *, lookup=None, smooth: bool = True,
              keep_view: bool = False) -> None:
+        self._use_canvas()
         same_size = self.image is not None and self.image.size == image.size
         self.image, self.lookup, self.smooth, self.message = image, lookup, smooth, ""
         self.title.set(title)
@@ -53,6 +101,7 @@ class ImageViewer(ttk.Frame):
         self.render()
 
     def show_message(self, message: str, title: str = "") -> None:
+        self._use_canvas()
         self.image, self.lookup, self.message = None, None, message
         self.title.set(title)
         self.render()
@@ -256,7 +305,7 @@ class FileList(ttk.Frame):
         self.next_button.state(["!disabled"] if 0 <= index < total - 1 else ["disabled"])
 
     def _show_current(self) -> None:
-        from psib_gui.results import csv_preview_image, figure_note
+        from psib_gui.results import figure_note, read_table
         self._update_position()
         path = self.current_path()
         if path is None:
@@ -268,8 +317,10 @@ class FileList(ttk.Frame):
                 self.viewer.show(image, path.stem.replace("_", " "))
                 text = figure_note(path)
             else:
-                self.viewer.show(csv_preview_image(path), path.name)
-                text = f"{path.name}: primeras filas de la tabla (el archivo completo queda en la carpeta)."
+                header, rows, total = read_table(path)
+                shown = f"{len(rows)} de {total} filas" if total > len(rows) else f"{total} filas"
+                self.viewer.show_table(header, rows, self.table_var.get(), f"{path.name} · {shown}")
+                text = f"Tabla «{self.table_var.get()}» (archivo {path.name}): {shown}, {len(header)} columnas."
         except (OSError, ValueError) as exc:
             self.viewer.show_message(f"No se pudo abrir {path.name}: {exc}")
             return
