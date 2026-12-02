@@ -20,17 +20,20 @@ class ReleaseSelectionTests(unittest.TestCase):
         self.assertEqual(cfg['selection']['slices_per_case'], 5)
         # IDs deliberately non-consecutive: membership, not range(131), matters.
         available = list(range(10, 272, 2))
-        def slices(*args, **kwargs):
+        def volume(*args, **kwargs):
+            labels = np.ones((12, 12, 5), dtype=np.uint8)
             for k, area in enumerate([0, 25, 40, 60, 100]):
-                labels = np.ones((12, 12), dtype=np.uint8)
-                labels.flat[:area] = 2
-                yield k, None, labels, (1., 1., 15.)
+                plane = np.ones((12, 12), dtype=np.uint8)
+                plane.flat[:area] = 2
+                labels[:, :, k] = plane
+            return labels
         with tempfile.TemporaryDirectory() as temp:
             cfg['output_dir'] = str(Path(temp) / 'results')
             config = Path(temp) / 'config.yaml'
             config.write_text(yaml.safe_dump(cfg))
             with patch('scripts.select_slices_2d.list_cases', return_value=available), \
-                 patch('scripts.select_slices_2d.iter_case_slices', side_effect=slices), \
+                 patch('scripts.select_slices_2d.load_segmentation', side_effect=volume), \
+                 patch('scripts.select_slices_2d.case_spacing', return_value=(1., 1., 15.)), \
                  redirect_stdout(StringIO()):
                 output = select_2d(config)
             rows = pd.read_csv(output)

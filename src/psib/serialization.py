@@ -1,20 +1,5 @@
-"""Escritura atómica de diagnósticos JSON con valores NumPy."""
-import json
-from pathlib import Path
-import numpy as np
+"""Compatibility alias: this module now lives in psib.core.serialization."""
+import importlib as _importlib
+import sys as _sys
 
-
-def _json_default(value):
-    if isinstance(value, np.generic):
-        return value.item()
-    if isinstance(value, np.ndarray):
-        return value.tolist()
-    raise TypeError(type(value).__name__)
-
-
-def atomic_json(path, value):
-    path = Path(path)
-    temporary = path.with_name(path.name + '.tmp')
-    temporary.write_text(json.dumps(value, indent=2, allow_nan=False,
-                                    default=_json_default) + '\n', encoding='utf-8')
-    temporary.replace(path)
+_sys.modules[__name__] = _importlib.import_module("psib.core.serialization")

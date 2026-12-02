@@ -61,33 +61,26 @@ class DetectionTests(unittest.TestCase):
             with self.assertRaises(ValueError):detect_slice(hu,liver,(1,1),settings)
 
     def test_anisotropic_axes_and_gui_preview(self):
-        from types import SimpleNamespace
-        from unittest.mock import Mock
-        from scripts.gui import TpiLauncher
+        from psib.explore.stages import slice_stages
         hu=np.full((30,40),100.);hu[10:15,10:18]=40
         liver=np.ones_like(hu,bool)
         cfg={'detection':{'enabled':True,'method':'watershed'}}
         expected=configured_prediction(hu,liver,(.5,1.2),cfg)['mask']
         transposed=configured_prediction(hu.T,liver.T,(1.2,.5),cfg)['mask']
         np.testing.assert_array_equal(expected,transposed.T)
-        preview=SimpleNamespace(case_volume=hu[:,:,None],case_labels=liver[:,:,None],
-            case_spacing=(.5,1.2,2),slice_var=Mock(),figure_title=Mock(),view_mode=Mock(),
-            current_settings=lambda:(cfg,{}),selected_case_id=lambda:1,
-            draw_case_image=Mock(),update_slice_metrics=Mock(),refresh_steps=Mock(),append_log=Mock())
-        preview.slice_var.get.return_value=0
-        preview.view_mode.get.return_value='Entrada'
-        preview.redraw_slice_overlay=lambda:TpiLauncher.redraw_slice_overlay(preview)
-        TpiLauncher.show_case_slice(preview)
-        np.testing.assert_array_equal(expected,preview.current_prediction)
-        self.assertIs(preview.draw_case_image.call_args.args[0],preview.current_hu)
-        preview.append_log.assert_not_called()
+        # The lab's stage view (GUI preview) shows exactly the detector's mask.
+        stages=slice_stages(hu,liver,cfg,(.5,1.2,2))
+        self.assertEqual([s.key for s in stages],['hu','window','detector','result'])
+        np.testing.assert_array_equal(expected,stages[-1].mask)
 
     def test_compression_detector_receives_restored_hu(self):
         from scripts.run_compression import process_slice
         hu=np.full((24,24),100.);hu[8:14,8:14]=40
         labels=np.ones_like(hu,np.uint8);labels[8:14,8:14]=2
         cfg={'detection':{'enabled':True},'preprocessing':{'hu_window':{'center':50,'width':200}}}
-        rows, images, reference, masks=process_slice(1,0,hu,labels,(1,1,1),cfg,[75])
+        from psib.explore.predictors import detector_predictor
+        # The lab hands the detector to the final script through its predictor hook.
+        rows, images, reference, masks=process_slice(1,0,hu,labels,(1,1,1),cfg,[75],predictor=detector_predictor(cfg))
         restored=images['control'].astype(np.float32)/255*200-50
         expected=configured_prediction(restored,labels>0,(1,1),cfg)['mask']
         np.testing.assert_array_equal(expected,masks['uncompressed_8bit'])
@@ -144,7 +137,8 @@ class DetectionTests(unittest.TestCase):
 
     def test_runner_and_3d_use_same_masks(self):
         from scripts.run_segmentation import run_experiment
-        from scripts.evaluate_morphology_3d import resolve_configuration, _measure_case
+        from scripts.evaluate_morphology_3d import _measure_case
+        from scripts.explore.run_with_detector import resolve_lab_configuration as resolve_configuration
         with tempfile.TemporaryDirectory() as d:
             root=Path(d);data=root/'data';data.mkdir();out=root/'out';out.mkdir()
             hu=np.full((16,16,2),100.,dtype=np.float32);hu[5:9,5:9,:]=20
@@ -158,7 +152,9 @@ class DetectionTests(unittest.TestCase):
                 run=run_experiment(path,'tiny')
             cid,settings=resolve_configuration(run,'det_000')
             dest=root/'3d';dest.mkdir()
-            _measure_case(1,data,settings,cfg,8,dest,cid)
+            _measure_case(1,data,settings,cfg,8,dest,cid,
+                          predictor_spec=('psib.explore.predictors.settings_predictor',(settings,cfg)),
+                          postprocess_3d=False)
             volume=np.load(dest/'case_001_masks_3d.npz')['prediction_raw']
             for k in range(2):
                 expected=configured_prediction(hu[:,:,k],labels[:,:,k]>0,(1,1),cfg)['mask']

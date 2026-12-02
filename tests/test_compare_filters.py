@@ -68,7 +68,7 @@ class CompareFiltersTests(unittest.TestCase):
 
     def test_missing_and_empty_selection(self):
         self.selection.unlink()
-        with self.assertRaisesRegex(FileNotFoundError, "Run scripts/select_slices_2d.py"):
+        with self.assertRaisesRegex(FileNotFoundError, "Run scripts/final/select_slices_2d.py"):
             comparison.compare_filters(self.config)
         for text in ("", "case_id,slice_index\n"):
             self.selection.write_text(text)

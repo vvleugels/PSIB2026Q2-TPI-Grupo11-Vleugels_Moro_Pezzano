@@ -20,12 +20,20 @@ resultados. El ajuste previo utilizó diez pacientes del mismo conjunto.
 
 ## Entradas, configuración y presets
 
-`config.yaml` contiene parámetros portables; `config.local.yaml`, si existe
-junto al YAML solicitado, lo reemplaza completamente. Se conservan claves
-`data_dir`, `output_dir`, `selection`, `preprocessing`, `segmentation`,
-`detection`, `features`, `compression`, `reconstruction` y `edge_analysis`.
-Las rutas se resuelven respecto de la ubicación del YAML. La carga crea la
-carpeta de salida cuando hace falta.
+`config.yaml` contiene solo el flujo final: `data_dir`, `output_dir`,
+`selection`, `preprocessing`, `segmentation`, `features`, `lesion_eval`,
+`morphology3d_prediction`, `compression` y `reconstruction`.
+`config.local.yaml`, si existe junto al YAML solicitado, lo reemplaza
+completamente. Las rutas se resuelven respecto del YAML que las define. La
+carga crea la carpeta de salida cuando hace falta.
+
+Un YAML puede empezar con `extends: <otro.yaml>` (ruta relativa a sí mismo):
+hereda todo y reemplaza solo las claves que define, combinando secciones
+anidadas clave por clave. `config/explore/lab.yaml` extiende `config.yaml` y
+agrega lo exploratorio: CLAHE, `edge_analysis`, umbral global/estadístico,
+`detection` (apagado) y `local_pipeline`. Las configuraciones guardadas desde
+el laboratorio de la GUI también usan `extends`. El flujo final rechaza una
+configuración con `detection.enabled: true` (`ExperimentalConfigError`).
 
 `selection.case_ids` permite fijar IDs y prevalece sobre `n_cases`. El archivo
 final no contiene esa lista. `slices_per_case` admite 3–5. La estrategia
@@ -37,15 +45,16 @@ si `data_dir` no tiene pares, busca en `data/Selected_database`; esa carpeta no
 se entrega y no altera el requisito de cantidad de pacientes. Los demás flujos
 utilizan la ruta configurada. No se proporciona ni se copia ningún dataset.
 
-Los recursos de `config/presets/` se distribuyen con el código:
+Los recursos de `config/explore/presets/` se distribuyen con el código:
 
 - `controls.json`: alternativas históricas HU, Otsu con CLAHE y Otsu sin CLAHE,
-  utilizadas por el selector de presets de la GUI. El nombre histórico `default`
-  no corresponde a la configuración final.
+  utilizadas por el selector de presets del laboratorio. El nombre histórico
+  `default` no corresponde a la configuración final. Al aplicar un preset se
+  copian todos sus valores, sin forzar parámetros de otro filtro.
 - `preset_growth.yaml`, `preset_contour.yaml`, `preset_graphcut.yaml`: ajustes
-  parciales para **Cargar preset local YAML**. No son configuraciones completas
-  de lote. Para un lote, copiar el config principal y sustituir las secciones
-  del preset; mantener explícitamente rutas, selección y demás parámetros.
+  parciales de los detectores locales. En la GUI se aplican sobre la
+  configuración actual. Para un lote por consola, crear un YAML con
+  `extends: ../../config.yaml` (o `../lab.yaml`) y las secciones del preset.
 
 Los detectores locales admiten `local_pipeline: configured`, que aplica el
 preprocesamiento configurado y la morfología final, o `raw_hu` para operar sobre
@@ -57,31 +66,45 @@ intensidades; no atribuir a ambas variantes los mismos resultados.
 Todos los comandos se ejecutan desde la raíz con el entorno activado. Los que
 admiten argumentos muestran sus opciones con `--help`. `explore_dataset.py`,
 `select_cases.py` y `preprocess_selected.py` leen directamente el config de la
-raíz y su posible reemplazo local; no tienen parser de argumentos.
+raíz y su posible reemplazo local; no tienen parser de argumentos. Las rutas
+viejas `scripts/<nombre>.py` siguen funcionando como atajos a las nuevas.
+
+**Flujo final** (`scripts/final/`; no importan nada del laboratorio, lo verifica
+`tests/test_architecture.py`):
 
 | Script | Función y requisitos |
 | --- | --- |
-| `gui.py` | Interfaz Tk: carga, navegación, ajustes, segmentación, cuantificación y resultados. |
 | `run_tpi.py` | Selecciona cortes y ejecuta el flujo principal con un ID temporal nuevo. |
-| `select_slices_2d.py` | Genera la selección estratificada con lecturas 2D de máscaras. |
+| `select_slices_2d.py` | Genera la selección estratificada (lee cada máscara una sola vez). |
+| `run_segmentation.py` | Segmenta una selección existente con el método final; `--run-id` obligatorio. |
+| `analyze_lesion_sizes_2d.py` | Cobertura y Dice por lesión de tumores medianos y grandes de una corrida 2D. |
+| `extract_features.py` | Geometría y GLCM en regiones de referencia; `--levels 8 16 32` evalúa sensibilidad a cuantización. |
+| `analyze_morphology_3d.py` | Volumen, componentes y diámetros de las máscaras de referencia de los casos seleccionados. |
+| `evaluate_morphology_3d.py` | Aplica el método a todos los cortes de cada volumen y compara en 3D; `--workers N` procesa casos en paralelo. |
+| `run_compression.py` | Control de 8 bits, PNG, Huffman, RLE y compresión con pérdida DCT; requiere selección previa. |
+| `run_reconstruction.py` | Proyecciones simuladas, reconstrucciones y comparación; requiere selección previa. |
+
+**Laboratorio** (`scripts/explore/`; parten de `config/explore/lab.yaml`):
+
+| Script | Función y requisitos |
+| --- | --- |
+| `run_segmentation_lab.py` | Segmentación con cualquier umbral, operador de bordes o detector; `--sweep` habilita el barrido básico de umbrales y morfología. |
+| `run_with_detector.py` | Corre compresión, reconstrucción o el análisis 3D con un detector experimental (`compression`, `reconstruction`, `morphology3d`). |
+| `run_detection.py` | Detectores HU por histéresis/watershed; corrida individual, barrido y benchmark. El benchmark exige insumos adicionales. |
+| `run_local_segmentation.py` | Ejecuta un preset local o híbrido completo con `--config` y `--run-id`. |
+| `stages_cli.py` | Guarda como PNG la tira de etapas de un corte (`--case`, `--slice`). |
 | `explore_dataset.py` | Inventario volumétrico de una muestra de hasta `candidate_pool_size` casos, contexto y figuras. Por defecto 15, no 131. |
-| `select_cases.py` | Selección alternativa balanceada desde `dataset_inventory.csv`; reemplaza el CSV de selección. No usar para reproducir el lote final de 131 casos. |
+| `select_cases.py` | Selección alternativa balanceada desde `dataset_inventory.csv`; reemplaza el CSV de selección. No usar para reproducir el lote final. |
 | `preprocess_selected.py` | Figuras de los cortes seleccionados antes y después del procesamiento. |
 | `compare_filters.py` | Compara filtros bilateral, gaussiano y media sobre el primer corte seleccionado. |
-| `run_segmentation.py` | Segmentación de una selección existente; `--run-id` obligatorio. `--sweep` habilita el barrido básico de umbrales y morfología. |
-| `run_detection.py` | Ejecutor HU usado por el despachador; admite corrida individual y opciones de comparación interna. El benchmark exige insumos adicionales y no corresponde a la prueba final de 131 casos. |
-| `run_local_segmentation.py` | Ejecuta un preset local o híbrido completo con `--config` y `--run-id`; también lo utiliza el despachador. |
-| `extract_features.py` | Geometría y GLCM en regiones de referencia; `--levels 8 16 32` evalúa sensibilidad a cuantización. |
 | `plot_features.py` | Figuras de textura por corte y paciente a partir de tablas extraídas. |
 | `evaluate_lesions.py` | Correspondencias y métricas por lesión para una corrida y configuración. |
 | `analyze_agreement.py` | Bland–Altman y correlaciones a partir de `lesion_matches.csv`. |
 | `compare_methods.py` | Comparación pareada por paciente de configuraciones de una corrida, Wilcoxon y Holm. |
-| `analyze_morphology_3d.py` | Volumen, componentes y diámetros de las máscaras de referencia de los casos seleccionados. |
-| `evaluate_morphology_3d.py` | Apila predicciones 2D a lo largo de volúmenes seleccionados y las compara con referencia. |
-| `run_compression.py` | Control de 8 bits, PNG, Huffman, RLE y compresión con pérdida DCT; requiere selección previa. |
-| `run_reconstruction.py` | Proyecciones simuladas, reconstrucciones y comparación; requiere selección previa. |
-| `check_requirements.py` | Comprueba versiones de dependencias directas. |
-| `build_icons.py` | Regenera recursos PNG e ICO; los recursos ya están incluidos. |
+
+**Otros** (`scripts/`): `gui.py` abre la interfaz (código en `src/psib_gui/`);
+`check_requirements.py` comprueba versiones de dependencias directas;
+`build_icons.py` regenera recursos PNG e ICO, que ya están incluidos.
 
 `PSIB.bat` prepara el entorno y abre la GUI en Windows; `liver_tumor.sh` activa
 un entorno existente en Linux. `create_shortcut.ps1` crea accesos directos de
@@ -127,8 +150,8 @@ capacidad diagnóstica autónoma.
 Después de generar la selección:
 
 ```bash
-python scripts/analyze_morphology_3d.py                 # opcional: --cases 3 10 --run-id NOMBRE
-python scripts/evaluate_morphology_3d.py --run-id ID_CORRIDA --configuration-id cfg_000
+python scripts/final/analyze_morphology_3d.py           # opcional: --cases 3 10 --run-id NOMBRE
+python scripts/final/evaluate_morphology_3d.py --run-id ID_CORRIDA --configuration-id cfg_000 --workers 4
 # opcional: --cases 3 10 · --min-component-mm3 50 · --min-slices 2 · --save-masks
 ```
 
@@ -164,10 +187,24 @@ no confundir sus pérdidas con las del HU original ni con una adquisición clín
 
 ## Organización interna y pruebas
 
-`src/psib/` agrupa carga/configuración, dataset, preprocesamiento, segmentadores,
-características, métricas, evaluación, compresión, reconstrucción, visualización
-y estado de la GUI. `serialization.py` escribe diagnósticos JSON de manera
-atómica y acepta valores NumPy. Los scripts coordinan estas funciones.
+`src/psib/` está dividido en tres paquetes:
+
+- `core/`: lo que comparten ambos lados: configuración (con `extends`), carga
+  de datos, preprocesamiento, umbral y morfología, métricas, características,
+  morfología 3D, dataset y serialización.
+- `final/`: el método elegido en un solo lugar (`pipeline.predict_slice`, que
+  usan la corrida 2D, el 3D, la compresión y la reconstrucción), el resumen de
+  corridas, la compresión y la reconstrucción.
+- `explore/`: detectores, segmentación local e híbrida, análisis de bordes,
+  evaluación por lesión, los *predictores* que el laboratorio pasa a los
+  scripts finales y `stages.py`, el motor de etapas del laboratorio (cada
+  imagen intermedia de un corte, con caché por etapa).
+
+Los nombres viejos (`psib.data_io`, `psib.detection`, …) siguen funcionando
+como alias. `src/psib_gui/` contiene la interfaz: la lógica sin Tk (`forms`,
+`render`, `results`, `tasks`, con tests) y las pantallas (`app`,
+`final_mode`, `lab_mode`, `viewer`, `widgets`). `serialization.py` escribe
+diagnósticos JSON de manera atómica y acepta valores NumPy.
 
 `tests/` conserva pruebas unitarias e integraciones sintéticas, incluidas
 segmentación local/híbrida, compresión y reconstrucción. Los fixtures versionados

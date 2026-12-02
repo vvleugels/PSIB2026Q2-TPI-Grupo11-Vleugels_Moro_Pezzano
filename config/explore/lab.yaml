@@ -1,0 +1,35 @@
+# Configuración del LABORATORIO: hereda todo el flujo final y agrega lo exploratorio.
+# Los scripts de scripts/explore/ y el modo Laboratorio de la interfaz parten de acá.
+extends: ../../config.yaml
+
+preprocessing:
+  enhancement:          # realce disponible para probar (el final usa method: none)
+    method: none
+    contrast: 1.0
+    clahe_clip_limit: 0.1
+    clahe_kernel_size: 5
+
+segmentation:           # valores usados por los métodos global y estadístico
+  threshold: 0.45
+  k: 1.0
+
+edge_analysis:          # none | sobel | prewitt | laplace (con realce laplaciano)
+  operator: none
+  sharpen_alpha: 0.5
+
+detection:              # detectores experimentales (apagados por defecto)
+  enabled: false
+  method: hysteresis
+  sigma_mm: 0.6
+  high: 1.0
+  low: 0.33
+  min_area_mm2: 1.0
+  background_sigma_mm: 10.0
+  noise_floor_hu: 5.0
+local_pipeline: configured
+
+selection:
+  candidate_pool_size: 15   # inventario de explore_dataset / select_cases
+
+dataset_context:
+  density_tolerance_hu: 5
