@@ -1,7 +1,7 @@
 # Configuración del FLUJO FINAL del TPI (solo lo que usa el método elegido).
 # Lo exploratorio (detectores, operadores de bordes, CLAHE, barridos) está en
 # config/explore/lab.yaml, que hereda de este archivo.
-data_dir: data/Task03_Liver
+data_dir: data/Selected_database
 output_dir: results
 
 selection:            # casos y cortes a evaluar
