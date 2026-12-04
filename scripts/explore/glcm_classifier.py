@@ -6,15 +6,20 @@ folds. See «GLCM tissue classification.md» and ``psib.explore.glcm_classifier`
     python scripts/explore/glcm_classifier.py manifest --run-id dev1
     python scripts/explore/glcm_classifier.py audit    --run-id dev1
     python scripts/explore/glcm_classifier.py develop  --run-id dev1 --workers 4
-    python scripts/explore/glcm_classifier.py freeze   --run-id dev1
-    python scripts/explore/glcm_classifier.py test     --run-id dev1 --workers 2
+    python scripts/explore/glcm_classifier.py freeze-best --run-id dev1      # best variant by LOPO
+    python scripts/explore/glcm_classifier.py test-sample --run-id dev1 --workers 2
+    python scripts/explore/glcm_classifier.py freeze --run-id dev1 --feature-set intensity_glcm   # additions-only
+    python scripts/explore/glcm_classifier.py local-volumes --run-id dev1
+    python scripts/explore/glcm_classifier.py test --bundle results/glcm_classifier/dev1/bundle.json --output ...
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import itertools
 import json
 import platform
+import subprocess
 import sys
 import time
 from concurrent.futures import ProcessPoolExecutor
@@ -42,6 +47,43 @@ SEED = 2026
 TARGET_SLICES = 20        # per patient: evenly spaced over the eligible-lesion z-range, end slices kept
 CONTROL_SLICES = 8        # per patient: seeded liver slices without an eligible lesion
 SAMPLES_PER_SLICE = 300   # tumour and healthy pixels sampled per pilot slice (per class)
+SAMPLES_PER_PATIENT = 12000
+CACHE_SCHEMA = 2
+
+
+def digest(value) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def source_identity(case, data_dir) -> list[dict]:
+    from psib.core.data_io import _pairs
+    paths = _pairs(data_dir)[int(case)]
+    return [{"path": str(p.resolve()), "bytes": p.stat().st_size,
+             "mtime_ns": p.stat().st_mtime_ns} for p in paths]
+
+
+def code_identity() -> str:
+    paths = [Path(__file__), ROOT / "src/psib/explore/glcm_features.py",
+             ROOT / "src/psib/explore/glcm_classifier.py",
+             ROOT / "src/psib/core/preprocessing.py", ROOT / "src/psib/core/segmentation.py",
+             ROOT / "src/psib/core/data_io.py", ROOT / "src/psib/core/morphology3d.py"]
+    return hashlib.sha256(b"".join(p.read_bytes() for p in paths)).hexdigest()
+
+
+def select_target_slices(target, limit=TARGET_SLICES):
+    """Represent every eligible lesion, including each lesion's narrow axial end slices."""
+    from scipy import ndimage
+    components, count = ndimage.label(target, structure=np.ones((3, 3, 3), bool))
+    picks = set()
+    for obj in ndimage.find_objects(components, count):
+        if obj is not None:
+            lo, hi = obj[2].start, obj[2].stop - 1
+            picks.update((lo, (lo + hi) // 2, hi))
+    zs = np.flatnonzero(target.any(axis=(0, 1)))
+    if zs.size:
+        picks.update(int(z) for z in zs[np.linspace(0, len(zs) - 1, min(limit, len(zs))).round().astype(int)])
+    return sorted(picks)
+
 
 
 def baseline_config() -> dict:
@@ -150,6 +192,8 @@ def build_devset(target_dir: Path, source: Path, n_tumour: int = DEVSET_TUMOUR) 
 def build_manifest(run_id: str, data_dir: Path) -> Path:
     out = run_dir(run_id)
     out.mkdir(parents=True, exist_ok=True)
+    if (out / "manifest.json").exists():
+        raise ValueError("Run already has a manifest; use a new --run-id to change inputs.")
     ids = gc.dev_ids(data_dir)
     available = set(list_cases(data_dir))
     missing = [case for case in ids if case not in available]
@@ -165,13 +209,7 @@ def build_manifest(run_id: str, data_dir: Path) -> Path:
             raise ValueError(f"Caso {case}: etiquetas inesperadas {values}")
         masks = gc.lesion_masks(labels, spacing)
         liver_z = np.flatnonzero((labels > 0).any(axis=(0, 1)))
-        target_z = np.flatnonzero(masks.target.any(axis=(0, 1)))
-        if target_z.size:
-            picks = np.unique(np.round(np.linspace(target_z[0], target_z[-1], TARGET_SLICES)).astype(int))
-            picks = [int(z) for z in picks if masks.target[:, :, z].any()]
-            picks = sorted(set(picks) | {int(target_z[0]), int(target_z[-1])})   # narrow end slices stay
-        else:
-            picks = []
+        picks = select_target_slices(masks.target)
         controls = [int(z) for z in liver_z if not masks.target[:, :, z].any()]
         controls = sorted(int(z) for z in rng.choice(controls, size=min(CONTROL_SLICES, len(controls)), replace=False)) \
             if controls else []
@@ -180,7 +218,8 @@ def build_manifest(run_id: str, data_dir: Path) -> Path:
         patients.append({"case_id": case, "shape": list(shape), "spacing": [float(s) for s in spacing],
                          "labels": values, "eligible_lesions": sum(l["eligible"] for l in masks.lesions),
                          "small_lesions": sum(not l["eligible"] for l in masks.lesions),
-                         "target_slices": picks, "control_slices": controls})
+                         "target_slices": picks, "control_slices": controls,
+                         "sources": source_identity(case, data_dir)})
         print(f"Caso {case:03d}: {patients[-1]['eligible_lesions']} lesiones >=10 mm, "
               f"{patients[-1]['small_lesions']} chicas, {len(picks)}+{len(controls)} cortes piloto", flush=True)
     folds = [{"fold": i, "test": [case], "train": [c for c in ids if c != case]}
@@ -193,11 +232,20 @@ def build_manifest(run_id: str, data_dir: Path) -> Path:
                 "dev_ids": list(ids), "min_diameter_mm": gc.MIN_DIAMETER_MM,
                 "lesion_connectivity": gc.LESION_CONNECTIVITY, "diameter": "max axial Feret, voxel centres, mm",
                 "seed": SEED, "patients": patients, "folds": folds,
-                "baseline_config": baseline_config(), "versions": versions()}
+                "baseline_config": baseline_config(), "versions": versions(),
+                "code_sha256": code_identity(), "git_revision": git_revision()}
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     pd.DataFrame(lesion_rows).to_csv(out / "lesions.csv", index=False)
     print(f"Manifiesto: {out / 'manifest.json'}")
     return out
+
+
+def git_revision() -> str | None:
+    try:
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True,
+                                       stderr=subprocess.DEVNULL).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
 
 
 def load_manifest(run_id: str) -> dict:
@@ -305,9 +353,21 @@ def extract_patient(run_id: str, patient: dict, data_dir: str, window_mm: float,
     plus one row per baseline component (features use the baselines of slices z−1 and z+1)."""
     from psib.final.pipeline import predict_slice
     path = _cache_path(run_id, window_mm, patient["case_id"])
-    if path.is_file():
-        return str(path)
     config = FeatureConfig(window_mm=window_mm)
+    sources = source_identity(patient["case_id"], data_dir)
+    if "sources" in patient and sources != patient["sources"]:
+        raise ValueError("Source files changed since the manifest; create a new run")
+    identity = digest({"schema": CACHE_SCHEMA, "sources": sources, "patient": patient,
+                       "features": config.to_dict(), "baseline": cfg, "code": code_identity(),
+                       "numpy": np.__version__,
+                       "min_diameter": gc.MIN_DIAMETER_MM, "connectivity": gc.LESION_CONNECTIVITY})
+    if path.is_file():
+        try:
+            with np.load(path, allow_pickle=False) as cached:
+                if str(cached["fingerprint"]) == identity:
+                    return str(path)
+        except (ValueError, KeyError, OSError):
+            pass
     case, depth = patient["case_id"], patient["shape"][2]
     pilots = pilot_slices(patient)
     wanted = sorted({z + d for z in pilots for d in (-1, 0, 1) if 0 <= z + d < depth})
@@ -345,10 +405,15 @@ def extract_patient(run_id: str, patient: dict, data_dir: str, window_mm: float,
         for key, values in (("target", target), ("ignore", ignore), ("baseline", baseline), ("valid", result.valid)):
             pixel[key].append(values[liver])
     path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(path, **{key: np.concatenate(value) for key, value in pixel.items()},
+    if not pixel["features"]:
+        raise ValueError(f"No liver samples for patient {patient['case_id']}")
+    temporary = path.with_suffix(".tmp.npz")
+    np.savez_compressed(temporary, **{key: np.concatenate(value) for key, value in pixel.items()},
                         **{f"comp_{key}": (np.concatenate(value) if value else np.zeros(0)) for key, value in comp.items()},
                         names=np.array(FEATURE_NAMES), spacing=np.array(patient["spacing"]),
-                        shape=np.array(shape), feature_config=json.dumps(config.to_dict()))
+                        shape=np.array(shape), feature_config=json.dumps(config.to_dict()),
+                        fingerprint=identity)
+    temporary.replace(path)
     return str(path)
 
 
@@ -398,7 +463,13 @@ def training_rows(cache: dict, slices: list[dict], names, rng) -> tuple[np.ndarr
         lookup[item["rows"] * shape[1] + item["cols"]] = np.arange(sel.size)
         X.append(cache["features"][sel][lookup[picked]][:, index])
         y.append(labels)
-    return np.vstack(X).astype(float), np.concatenate(y)
+    X, y = np.vstack(X).astype(float), np.concatenate(y)
+    if len(y) > SAMPLES_PER_PATIENT:
+        selected = np.concatenate([rng.choice(np.flatnonzero(y == label),
+             size=min(SAMPLES_PER_PATIENT // 2, np.count_nonzero(y == label)), replace=False)
+             for label in (0, 1)])
+        X, y = X[selected], y[selected]
+    return X, y
 
 
 def evaluate_patient(cache: dict, slices: list[dict], probability: np.ndarray | None,
@@ -507,6 +578,8 @@ def develop(run_id: str, workers: int) -> Path:
                              "threshold": threshold, "opening_mm": opening, "min_area_mm2": area,
                              "case_id": test_case,
                              **evaluate_patient(cache, prepared[window][test_case], probability, fusion)})
+        # Persist partial evidence if a long sweep is interrupted. Freeze requires development.json.
+        pd.DataFrame(rows).to_csv(out / "develop_partial.csv", index=False)
         print(f"  adiciones {set_name} | ventana {window:g} mm | C={C}: listo", flush=True)
 
     # Component models (refine): one per window and C, leave one patient out.
@@ -551,6 +624,8 @@ def develop(run_id: str, workers: int) -> Path:
     frame = pd.concat([frame, pd.DataFrame(refine_rows)], ignore_index=True)
     frame.to_csv(out / "develop_per_patient.csv", index=False)
     summarize_develop(frame, out)
+    (out / "development.json").write_text(json.dumps({"manifest_sha256": digest(manifest),
+        "code_sha256": code_identity(), "versions": versions(), "selection_uses_development_only": True}, indent=2))
     print(f"\nTiempo total: {time.perf_counter() - start:.0f} s")
     return out
 
@@ -616,7 +691,7 @@ def bundle_path(run_id: str) -> Path:
     return run_dir(run_id) / "frozen_bundle.json"
 
 
-def freeze(run_id: str) -> Path:
+def freeze_best(run_id: str) -> Path:
     manifest = load_manifest(run_id)
     out = run_dir(run_id)
     summary = pd.read_csv(out / "develop_summary.csv", dtype=str)
@@ -788,19 +863,135 @@ def run_test(run_id: str, source: Path, workers: int, n: int = N_TEST) -> Path:
     return out
 
 
+def selected_configuration(run_id, feature_set="intensity_glcm"):
+    out = run_dir(run_id)
+    metadata = json.loads((out / "development.json").read_text())
+    manifest = load_manifest(run_id)
+    if metadata["manifest_sha256"] != digest(manifest) or metadata["code_sha256"] != code_identity():
+        raise ValueError("Development outputs no longer match manifest/code; rerun develop")
+    frame = pd.read_csv(out / "develop_summary.csv", dtype={"feature_set": str, "variant": str})
+    if "variant" in frame:      # round 2: the summary also holds reject/refine rows
+        frame = frame[frame.variant == "additions"]
+    choices = frame[frame.feature_set == feature_set]
+    if choices.empty:
+        raise ValueError(f"No development results for {feature_set}")
+    improving = choices[(choices.delta_dice > 0) & (choices.delta_recall > 0)]
+    best = (improving if len(improving) else choices).sort_values(
+        ["mean_dice", "mean_recall"], ascending=False).iloc[0].to_dict()
+    best = {k: v for k, v in ((k, _parse(v) if k not in ("variant", "feature_set") else v)
+                              for k, v in best.items()) if v is not None}
+    best["development_gate_met"] = bool(len(improving))
+    return best
+
+
+def fit_bundle(run_id, selection, excluded_case=None):
+    manifest = load_manifest(run_id)
+    names = gc.FEATURE_SETS[selection["feature_set"]]
+    ids = [c for c in manifest["dev_ids"] if c != excluded_case]
+    rng = np.random.default_rng(SEED + (excluded_case or 0))
+    parts = []
+    for patient in manifest["patients"]:
+        if patient["case_id"] not in ids:
+            continue
+        path = extract_patient(run_id, patient, manifest["data_dir"], selection["window_mm"], manifest["baseline_config"])
+        cache = load_cache(Path(path))
+        parts.append(training_rows(cache, prepare_slices(cache), names, rng))
+    X, y = np.vstack([p[0] for p in parts]), np.concatenate([p[1] for p in parts])
+    if len(np.unique(y)) != 2:
+        raise ValueError("Training requires both qualifying-tumor and healthy samples")
+    model = gc.LinearModel.fit(X, y, names, C=selection["C"])
+    return {"model": model.to_dict(), "feature_config": FeatureConfig(window_mm=selection["window_mm"]).to_dict(),
+            "fusion": gc.FusionConfig(**{k: selection[k] for k in ("threshold", "opening_mm", "min_area_mm2")}).to_dict(),
+            "baseline_config": manifest["baseline_config"], "development_ids": manifest["dev_ids"],
+            "training_ids": ids, "excluded_case": excluded_case, "versions": versions(),
+            "code_sha256": code_identity(), "manifest_sha256": digest(manifest), "selection": selection,
+            "scope": {"reference_min_diameter_mm": gc.MIN_DIAMETER_MM, "connectivity": gc.LESION_CONNECTIVITY,
+                      "diameter": "maximum axial Feret between voxel centers", "prediction_size_filter": False},
+            "training_rows": len(y), "seed": SEED, "created": datetime.now(timezone.utc).isoformat()}
+
+
+def freeze(run_id, feature_set="intensity_glcm"):
+    selection = selected_configuration(run_id, feature_set)
+    bundle = fit_bundle(run_id, selection)
+    destination = run_dir(run_id) / "bundle.json"
+    if destination.exists():
+        raise ValueError("Frozen bundle already exists; use a new run rather than overwrite it")
+    gc.save_bundle(destination, bundle)
+    gc.load_bundle(destination)
+    print(f"Frozen model: {destination}; development gate met: {selection['development_gate_met']}", flush=True)
+    return destination
+
+
+def local_volumes(run_id, feature_set="intensity_glcm", cases=None):
+    from psib.explore.glcm_evaluation import evaluate_volume, write_report
+    manifest = load_manifest(run_id)
+    selection = selected_configuration(run_id, feature_set)
+    ids = list(manifest["dev_ids"] if cases is None else cases)
+    if not ids or set(ids) - set(manifest["dev_ids"]):
+        raise ValueError("Local evaluation requires development patient IDs")
+    output = run_dir(run_id) / "local_volumes" / feature_set
+    for case in ids:
+        bundle = fit_bundle(run_id, selection, excluded_case=case)
+        assert case not in bundle["training_ids"]
+        folder = output / f"case_{case:03d}"
+        receipt = evaluate_volume(case, manifest["data_dir"], bundle, folder)
+        gc.save_bundle(folder / "fold_bundle.json", bundle)
+        (folder / "receipt.json").write_text(json.dumps(receipt, indent=2))
+        print(f"Local volume {case}: {receipt['seconds']:.1f}s", flush=True)
+    write_report(output, ids, {"evaluation_kind": "local development, patient-excluded models; settings tuned locally",
+                             "selection": selection, "code_sha256": code_identity()})
+    return output
+
+
+def test_volumes(bundle_path, data_dir, output, cases=None):
+    from psib.explore.glcm_evaluation import evaluate_volume, write_report, validate_test_ids
+    bundle = gc.load_bundle(Path(bundle_path))
+    available = list_cases(data_dir)
+    ids = list(available if cases is None else cases)
+    validate_test_ids(ids, bundle["development_ids"])
+    if set(ids) - set(available):
+        raise ValueError("Some requested test patients have no CT/mask pair")
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    test_manifest = {"bundle_sha256": bundle["sha256"], "case_ids": ids,
+                     "sources": {str(c): source_identity(c, data_dir) for c in ids}, "versions": versions()}
+    marker = output / "test_manifest.json"
+    if marker.exists() and json.loads(marker.read_text()) != test_manifest:
+        raise ValueError("Test output belongs to different inputs; select a new output directory")
+    marker.write_text(json.dumps(test_manifest, indent=2))
+    for case in ids:
+        folder = output / f"case_{case:03d}"
+        receipt_path = folder / "receipt.json"
+        if receipt_path.exists():
+            print(f"Already evaluated test patient {case}", flush=True)
+            continue
+        receipt = evaluate_volume(case, data_dir, bundle, folder)
+        receipt_path.write_text(json.dumps(receipt, indent=2))
+        print(f"Test volume {case}: {receipt['seconds']:.1f}s", flush=True)
+    return write_report(output, ids, {"evaluation_kind": "held-out patients, frozen model",
+                                     "bundle_sha256": bundle["sha256"]})
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=("build-devset", "manifest", "audit", "develop", "freeze", "test"))
+    parser.add_argument("command", choices=("build-devset", "manifest", "audit", "develop", "freeze-best",
+                                            "test-sample", "freeze", "local-volumes", "test"))
     parser.add_argument("--run-id", help="obligatorio salvo para build-devset")
     parser.add_argument("--data-dir", type=Path, default=DEV_DATA)
     parser.add_argument("--source", type=Path, default=FULL_DATA, help="build-devset: carpeta Task03 completa")
     parser.add_argument("--n-tumour", type=int, default=DEVSET_TUMOUR)
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--n-test", type=int, default=N_TEST)
-    args = parser.parse_args()
+    parser.add_argument("--feature-set", choices=tuple(gc.FEATURE_SETS), default="intensity_glcm")
+    parser.add_argument("--bundle", type=Path)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--cases", nargs="+", type=int)
     sys.stdout.reconfigure(errors="replace")
-    if args.command != "build-devset" and not args.run_id:
+    args = parser.parse_args()
+    if args.command not in ("build-devset", "test") and not args.run_id:
         parser.error("--run-id es obligatorio")
+    if args.command == "test" and (args.bundle is None or args.output is None):
+        parser.error("test requires --bundle and --output")
     if args.command == "build-devset":
         build_devset(args.data_dir.resolve(), args.source.resolve(), args.n_tumour)
     elif args.command == "manifest":
@@ -809,10 +1000,16 @@ def main() -> None:
         audit(args.run_id)
     elif args.command == "develop":
         develop(args.run_id, max(1, args.workers))
-    elif args.command == "freeze":
-        freeze(args.run_id)
-    else:
+    elif args.command == "freeze-best":
+        freeze_best(args.run_id)
+    elif args.command == "test-sample":
         run_test(args.run_id, args.source.resolve(), args.workers, args.n_test)
+    elif args.command == "freeze":
+        freeze(args.run_id, args.feature_set)
+    elif args.command == "local-volumes":
+        local_volumes(args.run_id, args.feature_set, args.cases)
+    else:
+        test_volumes(args.bundle, args.data_dir.resolve(), args.output, args.cases)
 
 
 if __name__ == "__main__":

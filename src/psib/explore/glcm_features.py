@@ -43,6 +43,17 @@ class FeatureConfig:
     min_pairs: int = 40              # windows with fewer valid pairs abstain (no addition)
     hu_clip: tuple = (-100.0, 250.0)  # intensity features are clipped to this HU range
 
+    def __post_init__(self):
+        positive = (self.window_mm, self.distance_mm, self.hu_width, self.min_pairs)
+        if not all(np.isfinite(v) and v > 0 for v in positive):
+            raise ValueError("Window, distance, HU width and minimum pairs must be positive.")
+        if self.levels < 2 or int(self.levels) != self.levels:
+            raise ValueError("levels must be an integer >= 2")
+        if not np.isfinite(self.hu_center) or not np.isfinite(self.smoothing_sigma_mm) or self.smoothing_sigma_mm < 0:
+            raise ValueError("Invalid HU center or smoothing sigma")
+        if len(self.hu_clip) != 2 or not np.isfinite(self.hu_clip).all() or self.hu_clip[0] >= self.hu_clip[1]:
+            raise ValueError("Invalid HU clipping interval")
+
     def to_dict(self) -> dict:
         return {key: (list(value) if isinstance(value, tuple) else value) for key, value in asdict(self).items()}
 
@@ -91,6 +102,20 @@ def offsets_for(distance: int) -> list[tuple[int, int]]:
     return result
 
 
+def physical_offsets(distance_mm: float, spacing) -> list[tuple[int, int]]:
+    """Round each physical displacement on its own axis, including anisotropic scans."""
+    result = []
+    for angle in ANGLES:
+        shift = (int(round(distance_mm * np.sin(angle) / spacing[0])),
+                 int(round(distance_mm * np.cos(angle) / spacing[1])))
+        if shift == (0, 0):
+            axis = 0 if abs(np.sin(angle)) >= abs(np.cos(angle)) else 1
+            shift = (1, 0) if axis == 0 else (0, 1)
+        if shift not in result:
+            result.append(shift)
+    return result
+
+
 def texture_image(hu: np.ndarray, liver: np.ndarray, config: FeatureConfig, spacing) -> np.ndarray:
     image = normalize_slice_hu(hu, {"enabled": True, "center": config.hu_center, "width": config.hu_width},
                                liver_mask=liver).astype(np.float64)
@@ -127,9 +152,14 @@ def local_glcm_features(hu: np.ndarray, liver: np.ndarray, spacing, config: Feat
     liver = np.asarray(liver, dtype=bool)
     if hu.shape != liver.shape or hu.ndim != 2:
         raise ValueError("hu y liver deben ser 2D y de igual forma.")
+    spacing = np.asarray(spacing, float)
+    if spacing.size < 2 or not np.isfinite(spacing[:2]).all() or (spacing[:2] <= 0).any():
+        raise ValueError("Positive finite in-plane spacing is required")
+    if not np.isfinite(hu).all():
+        raise ValueError("HU values must be finite")
     window = window_pixels(config.window_mm, spacing)
     distance = distance_pixels(config.distance_mm, spacing)
-    offsets = offsets_for(distance)
+    offsets = physical_offsets(config.distance_mm, spacing)
     features = {name: np.full(hu.shape, np.nan) for name in FEATURE_NAMES}
     valid_full = np.zeros(hu.shape, dtype=bool)
     if not liver.any():
@@ -160,6 +190,8 @@ def local_glcm_features(hu: np.ndarray, liver: np.ndarray, spacing, config: Feat
     used_offsets = np.zeros((height, width))
     pairs_total = np.zeros((height, width))
     for dr, dc in offsets:
+        if abs(dr) >= min(height, window[0]) or abs(dc) >= min(width, window[1]):
+            continue
         # Source pixels whose partner (r + dr, c + dc) is inside the box and both are liver.
         valid = np.zeros((height, width), dtype=bool)
         partner = np.zeros((height, width), dtype=np.int64)
@@ -168,10 +200,10 @@ def local_glcm_features(hu: np.ndarray, liver: np.ndarray, spacing, config: Feat
         rt = slice(rs.start + dr, rs.stop + dr)
         ct = slice(cs.start + dc, cs.stop + dc)
         valid[rs, cs] = mask[rs, cs] & mask[rt, ct]
-        partner[rs, cs] = quantized[rt, ct]
-        if not valid.any():  # tiny/thin liver: no pair for this offset anywhere, it contributes nothing
+        if not valid.any():
             continue
-        a =np.where(valid, quantized, 0).astype(np.float64)
+        partner[rs, cs] = quantized[rt, ct]
+        a = np.where(valid, quantized, 0).astype(np.float64)
         b = np.where(valid, partner, 0).astype(np.float64)
         diff2 = (a - b) ** 2
         def box_sum(values, shift=(dr, dc)):
@@ -192,26 +224,27 @@ def local_glcm_features(hu: np.ndarray, liver: np.ndarray, spacing, config: Feat
         low_code = np.minimum(quantized, partner)
         high_code = np.maximum(quantized, partner)
         code = low_code * levels + high_code
-        present, index = np.unique(code[valid], return_inverse=True)
-        onehot = np.zeros((len(present), height, width), dtype=np.int16)
-        rr, cc = np.nonzero(valid)
-        onehot[index, rr, cc] = 1
-        counts = box_sum(onehot)                                 # (codes, H, W) integer pair counts m
-        del onehot
-        diagonal = (present // levels) == (present % levels)
+        present = np.unique(code[valid])
         # Symmetric matrix: a diagonal cell holds m/n; an off-diagonal pair holds m/(2n) in two cells.
         #   ASM     = (Σ_diag m² + ½ Σ_off m²) / n²
         #   entropy = log2 n − (Σ m·log2 m − Σ_off m) / n        (Σ m = n)
         # Integer counts are bounded by the window area, so m² and m·log2 m come from lookup tables.
-        top = int(counts.max()) + 1
+        top = window[0] * window[1] + 1
         squares_lut = np.arange(top, dtype=np.float64) ** 2
         xlogx_lut = np.zeros(top)
         xlogx_lut[1:] = np.arange(1, top) * np.log2(np.arange(1, top))
-        weights = np.where(diagonal, 1.0, 0.5)
-        square_sum = np.tensordot(weights, squares_lut[counts], axes=(0, 0))
-        xlogx_sum = xlogx_lut[counts].sum(axis=0)
-        off_diagonal = counts[~diagonal].sum(axis=0) if (~diagonal).any() else 0
-        del counts
+        square_sum = np.zeros(mask.shape)
+        xlogx_sum = np.zeros(mask.shape)
+        off_diagonal = np.zeros(mask.shape)
+        # Bound memory independently of gray-level count; never materialize all pair maps.
+        for start in range(0, len(present), 8):
+            batch = present[start:start + 8]
+            counts = box_sum((code[None] == batch[:, None, None]) & valid[None])
+            diagonal = (batch // levels) == (batch % levels)
+            weights = np.where(diagonal, 1.0, 0.5)
+            square_sum += (weights[:, None, None] * squares_lut[counts]).sum(axis=0)
+            xlogx_sum += xlogx_lut[counts].sum(axis=0)
+            off_diagonal += counts[~diagonal].sum(axis=0)
         with np.errstate(invalid="ignore", divide="ignore"):
             asm = square_sum / n ** 2
             entropy = np.log2(n) - (xlogx_sum - off_diagonal) / n

@@ -128,6 +128,10 @@ pasar de uno a otro en cualquier momento.
    procesos en paralelo), tablas por caso y superficies.
 6. **Extras**: texturas GLCM, compresión y reconstrucción simulada.
 
+El clasificador supervisado GLCM aditivo tiene un flujo separado de desarrollo,
+congelado y evaluación por paciente. Ver [GLCM_IMPLEMENTATION.md](GLCM_IMPLEMENTATION.md)
+para comandos, resultados y reglas de exclusión de tumores de referencia menores de 10 mm.
+
 **Laboratorio de imágenes.** Se elige un caso y un corte; arriba aparece la
 **tira de etapas** (original, ventana, suavizado, realce, bordes, umbral,
 morfología y resultado). Al hacer clic en una etapa se agranda y a la
