@@ -6,6 +6,8 @@ folds. See «GLCM tissue classification.md» and ``psib.explore.glcm_classifier`
     python scripts/explore/glcm_classifier.py manifest --run-id dev1
     python scripts/explore/glcm_classifier.py audit    --run-id dev1
     python scripts/explore/glcm_classifier.py develop  --run-id dev1 --workers 4
+    python scripts/explore/glcm_classifier.py freeze   --run-id dev1
+    python scripts/explore/glcm_classifier.py test     --run-id dev1 --workers 2
 """
 from __future__ import annotations
 
@@ -60,18 +62,102 @@ def versions() -> dict:
 
 
 # ---------------------------------------------------------------------------------------
+# build-devset: enlarge data/Selected_database to N tumour patients (+ tumour-free control)
+# ---------------------------------------------------------------------------------------
+FULL_DATA = ROOT / "data" / "Task03_Liver"
+DEVSET_TUMOUR = 20
+DEVSET_CONTROLS = (105,)
+
+
+def scan_task03(source: Path, cache: Path) -> pd.DataFrame:
+    """Eligible-lesion count and tumour volume of every Task03 case (cached in a CSV)."""
+    from psib.core.data_io import case_spacing
+    if cache.is_file():
+        return pd.read_csv(cache)
+    rows = []
+    for case in list_cases(source):
+        labels = load_segmentation(case, source)
+        spacing = case_spacing(case, source)
+        masks = gc.lesion_masks(labels, spacing)
+        rows.append({"case_id": case, "eligible_lesions": sum(l["eligible"] for l in masks.lesions),
+                     "small_lesions": sum(not l["eligible"] for l in masks.lesions),
+                     "tumour_cm3": float((labels == 2).sum() * np.prod(spacing) / 1000)})
+        print(f"  escaneado caso {case:03d}: {rows[-1]['eligible_lesions']} lesiones >=10 mm", flush=True)
+    frame = pd.DataFrame(rows)
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    frame.to_csv(cache, index=False)
+    return frame
+
+
+def build_devset(target_dir: Path, source: Path, n_tumour: int = DEVSET_TUMOUR) -> Path:
+    import shutil
+    scan = scan_task03(source, OUTPUT / "devset" / "task03_scan.csv")
+    eligible = scan[scan.eligible_lesions > 0].copy()
+    eligible["tercile"] = pd.qcut(eligible.tumour_cm3, 3, labels=["small", "medium", "large"])
+    present = set(list_cases(target_dir))
+    keep = sorted(c for c in present if c in set(eligible.case_id))
+    if len(keep) > n_tumour:
+        raise ValueError(f"Ya hay {len(keep)} pacientes con tumor; el pedido es {n_tumour}.")
+    rng = np.random.default_rng(SEED)
+    chosen = list(keep)
+    quota = {name: n_tumour // 3 + (1 if i < n_tumour % 3 else 0)
+             for i, name in enumerate(["small", "medium", "large"])}
+    for name in quota:
+        have = int(eligible[eligible.case_id.isin(chosen)].tercile.eq(name).sum())
+        pool = sorted(set(eligible[eligible.tercile == name].case_id) - set(chosen) - set(DEVSET_CONTROLS))
+        take = max(0, min(quota[name] - have, n_tumour - len(chosen), len(pool)))
+        chosen += [int(c) for c in rng.choice(pool, size=take, replace=False)] if take else []
+    while len(chosen) < n_tumour:   # a tercile ran short: fill from any tercile
+        pool = sorted(set(eligible.case_id) - set(chosen) - set(DEVSET_CONTROLS))
+        chosen.append(int(rng.choice(pool)))
+    chosen = sorted(chosen)
+    for case in chosen + list(DEVSET_CONTROLS):
+        for folder in ("imagesTr", "labelsTr"):
+            source_file = source / folder / f"liver_{case}.nii.gz"
+            target_file = target_dir / folder / source_file.name
+            if not target_file.exists():
+                shutil.copy2(source_file, target_file)
+                print(f"  copiado {folder}/{source_file.name}", flush=True)
+            if target_file.stat().st_size != source_file.stat().st_size:
+                raise OSError(f"{target_file} no coincide con {source_file} (tamaño distinto).")
+    # dataset.json: every pair in the folder, plus the development roles.
+    info_path = target_dir / "dataset.json"
+    info = json.loads(info_path.read_text(encoding="utf-8"))
+    all_cases = sorted(list_cases(target_dir))
+    info["numTraining"] = len(all_cases)
+    info["description"] = (f"{len(all_cases)} labeled training cases selected from the 131-case Medical "
+                           "Segmentation Decathlon Task03 Liver split.")
+    info["training"] = [{"image": f"./imagesTr/liver_{c}.nii.gz", "label": f"./labelsTr/liver_{c}.nii.gz"}
+                        for c in all_cases]
+    info["development"] = {
+        "purpose": "GLCM tissue classifier development (leave-one-patient-out); never used for its final test.",
+        "tumourCases": chosen, "controlCases": list(DEVSET_CONTROLS), "seed": SEED,
+        "minDiameterMm": gc.MIN_DIAMETER_MM,
+        "selection": "kept existing cases with a lesion >= 10 mm; filled by seeded draw per tumour-volume "
+                     "tercile of all eligible Task03 cases"}
+    info_path.write_text(json.dumps(info, indent=2), encoding="utf-8")
+    table = eligible[eligible.case_id.isin(chosen)].assign(role="tumour")
+    table = pd.concat([table, scan[scan.case_id.isin(DEVSET_CONTROLS)].assign(role="control")])
+    table.to_csv(target_dir / "devset.csv", index=False)
+    print(f"Desarrollo: {len(chosen)} pacientes con tumor + controles {list(DEVSET_CONTROLS)}")
+    print(table.groupby("role").size().to_string())
+    return target_dir
+
+
+# ---------------------------------------------------------------------------------------
 # manifest
 # ---------------------------------------------------------------------------------------
 def build_manifest(run_id: str, data_dir: Path) -> Path:
     out = run_dir(run_id)
     out.mkdir(parents=True, exist_ok=True)
+    ids = gc.dev_ids(data_dir)
     available = set(list_cases(data_dir))
-    missing = [case for case in gc.DEV_IDS if case not in available]
+    missing = [case for case in ids if case not in available]
     if missing:
         raise FileNotFoundError(f"Faltan pacientes de desarrollo en {data_dir}: {missing}")
     rng = np.random.default_rng(SEED)
     patients, lesion_rows = [], []
-    for case in gc.DEV_IDS:
+    for case in ids:
         labels = load_segmentation(case, data_dir)
         shape, spacing = case_geometry(case, data_dir)
         values = sorted(int(v) for v in np.unique(labels))
@@ -97,14 +183,14 @@ def build_manifest(run_id: str, data_dir: Path) -> Path:
                          "target_slices": picks, "control_slices": controls})
         print(f"Caso {case:03d}: {patients[-1]['eligible_lesions']} lesiones >=10 mm, "
               f"{patients[-1]['small_lesions']} chicas, {len(picks)}+{len(controls)} cortes piloto", flush=True)
-    folds = [{"fold": i, "test": [case], "train": [c for c in gc.DEV_IDS if c != case]}
-             for i, case in enumerate(gc.DEV_IDS)]
+    folds = [{"fold": i, "test": [case], "train": [c for c in ids if c != case]}
+             for i, case in enumerate(ids)]
     for fold in folds:
         train = [p for p in patients if p["case_id"] in fold["train"]]
         fold["train_eligible_lesions"] = sum(p["eligible_lesions"] for p in train)
         fold["train_patients_with_targets"] = sum(p["eligible_lesions"] > 0 for p in train)
     manifest = {"created": datetime.now(timezone.utc).isoformat(), "data_dir": str(data_dir),
-                "dev_ids": list(gc.DEV_IDS), "min_diameter_mm": gc.MIN_DIAMETER_MM,
+                "dev_ids": list(ids), "min_diameter_mm": gc.MIN_DIAMETER_MM,
                 "lesion_connectivity": gc.LESION_CONNECTIVITY, "diameter": "max axial Feret, voxel centres, mm",
                 "seed": SEED, "patients": patients, "folds": folds,
                 "baseline_config": baseline_config(), "versions": versions()}
@@ -198,12 +284,16 @@ def audit(run_id: str) -> Path:
 
 
 # ---------------------------------------------------------------------------------------
-# develop: cached features, leave-one-patient-out comparison
+# develop: cached features, leave-one-patient-out comparison of four variants
+#   baseline · additions-only (doc rule: baseline survives) · reject-only · refine
 # ---------------------------------------------------------------------------------------
-WINDOWS_MM = (7.0, 11.0, 15.0)
+WINDOWS_MM = (7.0, 11.0)
 C_VALUES = (0.1, 1.0)
-THRESHOLDS = (0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 0.98)
+THRESHOLDS = (0.6, 0.7, 0.8, 0.9, 0.95, 0.98)
 CLEANUPS = ((0.0, 20.0), (0.0, 50.0), (1.0, 20.0), (1.0, 50.0))   # (opening_mm, min_area_mm2)
+COMPONENT_C = (0.1, 1.0)
+REJECT_THRESHOLDS = (0.1, 0.2, 0.3, 0.4, 0.5)
+REFINE_TOP = 10           # additions configurations combined with rejection
 
 
 def _cache_path(run_id: str, window_mm: float, case: int) -> Path:
@@ -211,60 +301,62 @@ def _cache_path(run_id: str, window_mm: float, case: int) -> Path:
 
 
 def extract_patient(run_id: str, patient: dict, data_dir: str, window_mm: float, cfg: dict) -> str:
-    """Features of every liver pixel of the pilot slices (+ labels, baseline) → one npz."""
+    """Pilot slices of one patient → npz with per-liver-pixel features, labels and baseline,
+    plus one row per baseline component (features use the baselines of slices z−1 and z+1)."""
     from psib.final.pipeline import predict_slice
     path = _cache_path(run_id, window_mm, patient["case_id"])
     if path.is_file():
         return str(path)
     config = FeatureConfig(window_mm=window_mm)
-    parts = {key: [] for key in ("features", "slice", "row", "col", "target", "ignore", "baseline", "valid")}
-    shapes = {}
-    for z, hu, labels, spacing, target, ignore in iter_pilot(patient, Path(data_dir)):
+    case, depth = patient["case_id"], patient["shape"][2]
+    pilots = pilot_slices(patient)
+    wanted = sorted({z + d for z in pilots for d in (-1, 0, 1) if 0 <= z + d < depth})
+    labels3d = load_segmentation(case, Path(data_dir))
+    masks = gc.lesion_masks(labels3d, patient["spacing"])
+    del labels3d
+    baselines, inputs = {}, {}
+    for z, hu, labels, spacing in iter_case_slices(case, wanted, Path(data_dir)):
         liver = labels > 0
-        if not liver.any():
-            continue
+        baselines[z] = predict_slice(hu, liver, cfg) if liver.any() else np.zeros(liver.shape, bool)
+        if z in pilots and liver.any():
+            inputs[z] = (hu, liver, spacing)
+    pixel = {key: [] for key in ("features", "slice", "row", "col", "target", "ignore", "baseline", "valid",
+                                 "component")}
+    comp = {key: [] for key in ("slice", "id", "features", "label")}
+    shape = None
+    for z in sorted(inputs):
+        hu, liver, spacing = inputs[z]
+        shape = liver.shape
+        target, ignore = masks.target[:, :, z], masks.ignore[:, :, z]
         result = local_glcm_features(hu, liver, spacing, config)
-        baseline = predict_slice(hu, liver, cfg)
+        baseline = baselines[z]
+        labels2d, count = gc.baseline_components(baseline)
+        neighbours = [baselines.get(z - 1), baselines.get(z + 1)]
+        comp["slice"].append(np.full(count, z, np.int32))
+        comp["id"].append(np.arange(1, count + 1, dtype=np.int32))
+        comp["features"].append(gc.component_features(labels2d, count, result.features, spacing, neighbours))
+        comp["label"].append(gc.component_labels(labels2d, count, target, ignore))
         rows, cols = np.nonzero(liver)
-        parts["features"].append(np.column_stack([result.features[n][liver] for n in FEATURE_NAMES]).astype(np.float32))
-        parts["slice"].append(np.full(rows.size, z, np.int32))
-        parts["row"].append(rows.astype(np.int32))
-        parts["col"].append(cols.astype(np.int32))
+        pixel["features"].append(np.column_stack([result.features[n][liver] for n in FEATURE_NAMES]).astype(np.float32))
+        pixel["slice"].append(np.full(rows.size, z, np.int32))
+        pixel["row"].append(rows.astype(np.int32))
+        pixel["col"].append(cols.astype(np.int32))
+        pixel["component"].append(labels2d[liver].astype(np.int32))
         for key, values in (("target", target), ("ignore", ignore), ("baseline", baseline), ("valid", result.valid)):
-            parts[key].append(values[liver])
-        shapes[z] = liver.shape
+            pixel[key].append(values[liver])
     path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(path, **{key: np.concatenate(value) for key, value in parts.items()},
+    np.savez_compressed(path, **{key: np.concatenate(value) for key, value in pixel.items()},
+                        **{f"comp_{key}": (np.concatenate(value) if value else np.zeros(0)) for key, value in comp.items()},
                         names=np.array(FEATURE_NAMES), spacing=np.array(patient["spacing"]),
-                        shape=np.array(next(iter(shapes.values()))), feature_config=json.dumps(config.to_dict()))
+                        shape=np.array(shape), feature_config=json.dumps(config.to_dict()))
     return str(path)
 
 
 def load_cache(path: Path) -> dict:
     with np.load(path, allow_pickle=False) as data:
-        return {key: data[key] for key in data.files}
-
-
-def training_rows(cache: dict, names, rng) -> tuple[np.ndarray, np.ndarray]:
-    """Per pilot slice: bounded seeded samples of target (borders + interior) and healthy liver."""
-    index = [list(FEATURE_NAMES).index(n) for n in names]
-    shape = tuple(int(v) for v in cache["shape"])
-    spacing = cache["spacing"]
-    X, y = [], []
-    for z in np.unique(cache["slice"]):
-        sel = np.flatnonzero(cache["slice"] == z)
-        rows, cols = cache["row"][sel], cache["col"][sel]
-        grid = lambda values: _grid(shape, rows, cols, values)
-        usable = grid(cache["valid"][sel] & np.isfinite(cache["features"][sel][:, index]).all(axis=1))
-        target = grid(cache["target"][sel])
-        healthy = grid(~cache["target"][sel] & ~cache["ignore"][sel])   # liver minus every reference tumour
-        picked, labels = gc.sample_pixels(target, healthy, usable, spacing, rng, SAMPLES_PER_SLICE, SAMPLES_PER_SLICE)
-        lookup = np.full(shape[0] * shape[1], -1, np.int64)
-        lookup[rows * shape[1] + cols] = np.arange(sel.size)
-        local = lookup[picked]
-        X.append(cache["features"][sel][local][:, index])
-        y.append(labels)
-    return np.vstack(X).astype(float), np.concatenate(y)
+        cache = {key: data[key] for key in data.files}
+    cache["comp_features"] = cache["comp_features"].reshape(-1, len(gc.COMPONENT_FEATURES))
+    return cache
 
 
 def _grid(shape, rows, cols, values) -> np.ndarray:
@@ -273,27 +365,97 @@ def _grid(shape, rows, cols, values) -> np.ndarray:
     return grid
 
 
-def evaluate_patient(cache: dict, probability: np.ndarray, fusion: gc.FusionConfig) -> dict:
-    """Patient-level scoped scores summed over its pilot slices (whole liver, not a balanced sample)."""
+def prepare_slices(cache: dict) -> list[dict]:
+    """Full-size grids of every pilot slice, built once per patient and reused by every config."""
     shape = tuple(int(v) for v in cache["shape"])
-    totals = {"tp": 0, "predicted": 0, "reference": 0, "fp": 0, "added": 0}
+    slices = []
     for z in np.unique(cache["slice"]):
         sel = np.flatnonzero(cache["slice"] == z)
         rows, cols = cache["row"][sel], cache["col"][sel]
-        liver = _grid(shape, rows, cols, np.ones(sel.size, bool))
-        baseline = _grid(shape, rows, cols, cache["baseline"][sel])
-        valid = _grid(shape, rows, cols, cache["valid"][sel])
-        prob = np.full(shape, np.nan)
-        prob[rows, cols] = probability[sel]
-        fused = gc.fuse(baseline, prob, liver, valid, cache["spacing"], fusion)
-        score = gc.scoped_scores(fused["mask"], _grid(shape, rows, cols, cache["target"][sel]),
-                                 _grid(shape, rows, cols, cache["ignore"][sel]))
+        comp_sel = np.flatnonzero(cache["comp_slice"] == z)
+        order = np.argsort(cache["comp_id"][comp_sel])
+        slices.append({"z": int(z), "sel": sel, "rows": rows, "cols": cols,
+                       "liver": _grid(shape, rows, cols, np.ones(sel.size, bool)),
+                       **{key: _grid(shape, rows, cols, cache[key][sel])
+                          for key in ("baseline", "valid", "target", "ignore", "component")},
+                       "comp_index": comp_sel[order]})
+    return slices
+
+
+def training_rows(cache: dict, slices: list[dict], names, rng) -> tuple[np.ndarray, np.ndarray]:
+    """Per pilot slice: bounded seeded samples of target (borders + interior) and healthy liver."""
+    index = [list(FEATURE_NAMES).index(n) for n in names]
+    shape = tuple(int(v) for v in cache["shape"])
+    X, y = [], []
+    for item in slices:
+        sel = item["sel"]
+        finite = np.isfinite(cache["features"][sel][:, index]).all(axis=1)
+        usable = _grid(shape, item["rows"], item["cols"], cache["valid"][sel] & finite)
+        healthy = item["liver"] & ~item["target"] & ~item["ignore"]    # liver minus every reference tumour
+        picked, labels = gc.sample_pixels(item["target"], healthy, usable, cache["spacing"], rng,
+                                          SAMPLES_PER_SLICE, SAMPLES_PER_SLICE)
+        lookup = np.full(shape[0] * shape[1], -1, np.int64)
+        lookup[item["rows"] * shape[1] + item["cols"]] = np.arange(sel.size)
+        X.append(cache["features"][sel][lookup[picked]][:, index])
+        y.append(labels)
+    return np.vstack(X).astype(float), np.concatenate(y)
+
+
+def evaluate_patient(cache: dict, slices: list[dict], probability: np.ndarray | None,
+                     fusion: gc.FusionConfig | None, keep_probability: np.ndarray | None = None,
+                     reject_threshold: float = 0.0) -> dict:
+    """Patient-level scoped scores summed over its pilot slices (whole liver, not a balanced sample).
+    ``probability``/``fusion`` give additions; ``keep_probability`` (per component row of the cache)
+    with ``reject_threshold`` removes baseline components (refine / reject-only)."""
+    shape = tuple(int(v) for v in cache["shape"])
+    totals = {"tp": 0, "predicted": 0, "reference": 0, "fp": 0, "added": 0, "rejected": 0, "rejected_tumour": 0}
+    for item in slices:
+        additions = None
+        if probability is not None and fusion is not None:
+            prob = np.full(shape, np.nan)
+            prob[item["rows"], item["cols"]] = probability[item["sel"]]
+            additions = gc.fuse(item["baseline"], prob, item["liver"], item["valid"], cache["spacing"],
+                                fusion)["additions"]
+        if keep_probability is not None:
+            result = gc.refine(item["baseline"], item["component"], keep_probability[item["comp_index"]],
+                               reject_threshold, additions)
+            mask = result["mask"]
+            totals["rejected"] += int(result["rejected"].sum())
+            totals["rejected_tumour"] += int((result["rejected"] & item["target"]).sum())
+        else:
+            mask = item["baseline"] if additions is None else item["baseline"] | additions
+        if additions is not None:
+            totals["added"] += int((additions & ~item["baseline"]).sum())
+        score = gc.scoped_scores(mask, item["target"], item["ignore"])
         for key in ("tp", "predicted", "reference", "fp"):
             totals[key] += score[key]
-        totals["added"] += int(fused["additions"].sum())
     denominator = totals["predicted"] + totals["reference"]
     return {"dice": 1.0 if denominator == 0 else 2 * totals["tp"] / denominator,
-            "recall": totals["tp"] / totals["reference"] if totals["reference"] else float("nan"), **totals}
+            "recall": totals["tp"] / totals["reference"] if totals["reference"] else float("nan"),
+            "precision": totals["tp"] / totals["predicted"] if totals["predicted"] else float("nan"), **totals}
+
+
+def _component_model(caches: dict, train: list[int], C: float) -> tuple[gc.LinearModel | None, np.ndarray]:
+    """Fit keep/reject on the training patients' labelled components. Returns ``(None, fill)`` when the
+    fold has fewer than two classes: the caller then keeps every component (no rejection)."""
+    X = np.vstack([caches[c]["comp_features"] for c in train])
+    y = np.concatenate([caches[c]["comp_label"] for c in train])
+    use = y >= 0
+    X, y = X[use], y[use]
+    fill = np.nanmean(X, axis=0) if len(X) else np.zeros(len(gc.COMPONENT_FEATURES))
+    if len(np.unique(y)) < 2:
+        return None, fill
+    X = np.where(np.isfinite(X), X, fill)
+    return gc.LinearModel.fit(X, y, gc.COMPONENT_FEATURES, C=C), fill
+
+
+def _keep_probability(model: gc.LinearModel | None, fill: np.ndarray, cache: dict) -> np.ndarray:
+    X = cache["comp_features"]
+    if model is None:
+        return np.ones(len(X))
+    if len(X) == 0:
+        return np.zeros(0)
+    return model.probability(np.where(np.isfinite(X), X, fill))
 
 
 def develop(run_id: str, workers: int) -> Path:
@@ -306,30 +468,29 @@ def develop(run_id: str, workers: int) -> Path:
     if workers > 1:
         with ProcessPoolExecutor(max_workers=workers) as pool:
             for path in pool.map(extract_patient, *zip(*jobs)):
-                print(f"  características: {Path(path).parent.name}/{Path(path).name}", flush=True)
+                print(f"  caracteristicas: {Path(path).parent.name}/{Path(path).name}", flush=True)
     else:
         for job in jobs:
-            print(f"  características: {Path(extract_patient(*job)).name}", flush=True)
-    print(f"Extracción: {time.perf_counter() - start:.0f} s", flush=True)
+            print(f"  caracteristicas: {Path(extract_patient(*job)).name}", flush=True)
+    print(f"Extraccion: {time.perf_counter() - start:.0f} s", flush=True)
 
-    rows = []
-    baseline_rows = []
     caches = {w: {p["case_id"]: load_cache(_cache_path(run_id, w, p["case_id"])) for p in patients}
               for w in WINDOWS_MM}
-    any_cache = caches[WINDOWS_MM[0]]
-    for case, cache in any_cache.items():   # unchanged baseline = no additions
-        score = evaluate_patient(cache, np.zeros(cache["slice"].size), gc.FusionConfig(threshold=2.0))
-        baseline_rows.append({"case_id": case, **score})
-    baseline = pd.DataFrame(baseline_rows)
-    baseline.to_csv(out / "develop_baseline_per_patient.csv", index=False)
+    prepared = {w: {case: prepare_slices(cache) for case, cache in caches[w].items()} for w in WINDOWS_MM}
+    first = WINDOWS_MM[0]
+    rows = []
+    for case in caches[first]:
+        rows.append({"variant": "baseline", "case_id": case,
+                     **evaluate_patient(caches[first][case], prepared[first][case], None, None)})
 
+    # Additions-only (the doc's hybrid): every pixel configuration, leave one patient out.
+    probabilities = {}
     for (set_name, names), window, C in itertools.product(gc.FEATURE_SETS.items(), WINDOWS_MM, C_VALUES):
         for fold in manifest["folds"]:
             test_case = fold["test"][0]
             rng = np.random.default_rng(SEED + test_case)
-            parts = [training_rows(caches[window][c], names, rng) for c in fold["train"]]
-            X = np.vstack([p[0] for p in parts])
-            y = np.concatenate([p[1] for p in parts])
+            parts = [training_rows(caches[window][c], prepared[window][c], names, rng) for c in fold["train"]]
+            X, y = np.vstack([p[0] for p in parts]), np.concatenate([p[1] for p in parts])
             if len(np.unique(y)) < 2:
                 raise ValueError(f"Fold {fold['fold']}: falta una clase en el entrenamiento.")
             model = gc.LinearModel.fit(X, y, names, C=C)
@@ -339,45 +500,319 @@ def develop(run_id: str, workers: int) -> Path:
             usable = cache["valid"] & np.isfinite(features).all(axis=1)
             probability = np.full(features.shape[0], np.nan)
             probability[usable] = model.probability(features[usable])
+            probabilities[(set_name, window, C, test_case)] = probability
             for threshold, (opening, area) in itertools.product(THRESHOLDS, CLEANUPS):
                 fusion = gc.FusionConfig(threshold=threshold, opening_mm=opening, min_area_mm2=area)
-                score = evaluate_patient(cache, probability, fusion)
-                rows.append({"feature_set": set_name, "window_mm": window, "C": C, "threshold": threshold,
-                             "opening_mm": opening, "min_area_mm2": area, "case_id": test_case,
-                             "train_rows": len(y), **score})
-        print(f"  {set_name} · ventana {window:g} mm · C={C}: listo", flush=True)
+                rows.append({"variant": "additions", "feature_set": set_name, "window_mm": window, "C": C,
+                             "threshold": threshold, "opening_mm": opening, "min_area_mm2": area,
+                             "case_id": test_case,
+                             **evaluate_patient(cache, prepared[window][test_case], probability, fusion)})
+        print(f"  adiciones {set_name} | ventana {window:g} mm | C={C}: listo", flush=True)
+
+    # Component models (refine): one per window and C, leave one patient out.
+    keep, no_model = {}, set()
+    for window, comp_C in itertools.product(WINDOWS_MM, COMPONENT_C):
+        for fold in manifest["folds"]:
+            test_case = fold["test"][0]
+            model, fill = _component_model(caches[window], fold["train"], comp_C)
+            if model is None:  # one class only in this fold: keep every component
+                no_model.add((window, comp_C, test_case))
+            keep[(window, comp_C, test_case)] = _keep_probability(model, fill, caches[window][test_case])
+            for threshold in REJECT_THRESHOLDS:
+                rows.append({"variant": "reject", "window_mm": window, "component_C": comp_C,
+                             "reject_threshold": threshold, "case_id": test_case,
+                             "component_fallback": (window, comp_C, test_case) in no_model,
+                             **evaluate_patient(caches[window][test_case], prepared[window][test_case], None, None,
+                                                keep[(window, comp_C, test_case)], threshold)})
+    if no_model:
+        print(f"  aviso: {len(no_model)} folds sin ambas clases de componente (no se rechaza nada)", flush=True)
+    print("  rechazo de componentes: listo", flush=True)
+
     frame = pd.DataFrame(rows)
+    add_keys = ["feature_set", "window_mm", "C", "threshold", "opening_mm", "min_area_mm2"]
+    top = (frame[frame.variant == "additions"].groupby(add_keys).dice.mean()
+           .sort_values(ascending=False).head(REFINE_TOP).reset_index())
+    refine_rows = []
+    for config in top.itertuples(index=False):
+        fusion = gc.FusionConfig(threshold=config.threshold, opening_mm=config.opening_mm,
+                                 min_area_mm2=config.min_area_mm2)
+        for comp_C, threshold in itertools.product(COMPONENT_C, REJECT_THRESHOLDS):
+            for fold in manifest["folds"]:
+                test_case = fold["test"][0]
+                w = config.window_mm
+                refine_rows.append({
+                    "variant": "refine", **{k: getattr(config, k) for k in add_keys}, "component_C": comp_C,
+                    "reject_threshold": threshold, "case_id": test_case,
+                    "component_fallback": (w, comp_C, test_case) in no_model,
+                    **evaluate_patient(caches[w][test_case], prepared[w][test_case],
+                                       probabilities[(config.feature_set, w, config.C, test_case)], fusion,
+                                       keep[(w, comp_C, test_case)], threshold)})
+    print("  refine: listo", flush=True)
+    frame = pd.concat([frame, pd.DataFrame(refine_rows)], ignore_index=True)
     frame.to_csv(out / "develop_per_patient.csv", index=False)
-    keys = ["feature_set", "window_mm", "C", "threshold", "opening_mm", "min_area_mm2"]
-    means = frame.groupby(keys).agg(mean_dice=("dice", "mean"), mean_recall=("recall", "mean"),
-                                    fp_pixels=("fp", "sum"), added=("added", "sum")).reset_index()
-    means["delta_dice"] = means.mean_dice - baseline.dice.mean()
-    means["delta_recall"] = means.mean_recall - baseline.recall.mean()
-    means = means.sort_values(["mean_dice", "mean_recall"], ascending=False)
-    means.to_csv(out / "develop_summary.csv", index=False)
-    best = means.groupby("feature_set", sort=False).head(1)
-    best.to_csv(out / "develop_best_per_feature_set.csv", index=False)
-    print(f"\nBaseline: Dice medio {baseline.dice.mean():.4f} · recall medio {baseline.recall.mean():.4f}")
-    print("Mejor configuración por conjunto de características (LOPO, cortes piloto):")
-    print(best.round(4).to_string(index=False))
+    summarize_develop(frame, out)
     print(f"\nTiempo total: {time.perf_counter() - start:.0f} s")
+    return out
+
+
+def summarize_develop(frame: pd.DataFrame, out: Path) -> None:
+    config_keys = ["feature_set", "window_mm", "C", "threshold", "opening_mm", "min_area_mm2", "component_C",
+                   "reject_threshold"]
+    frame = frame.copy()
+    for key in config_keys:
+        if key not in frame:
+            frame[key] = np.nan
+    keyed = frame.assign(**{k: frame[k].map(lambda v: "-" if pd.isna(v) else str(v)) for k in config_keys})
+    means = (keyed.groupby(["variant"] + config_keys)
+             .agg(mean_dice=("dice", "mean"), mean_recall=("recall", "mean"), mean_precision=("precision", "mean"),
+                  fp_pixels=("fp", "sum"), added=("added", "sum"), rejected=("rejected", "sum"),
+                  rejected_tumour=("rejected_tumour", "sum"), patients=("case_id", "nunique"))
+             .reset_index().sort_values("mean_dice", ascending=False))
+    base = means[means.variant == "baseline"].iloc[0]
+    means["delta_dice"] = means.mean_dice - base.mean_dice
+    means["delta_recall"] = means.mean_recall - base.mean_recall
+    means.to_csv(out / "develop_summary.csv", index=False)
+    best = means.groupby("variant", sort=False).head(1)
+    best.to_csv(out / "develop_best_per_variant.csv", index=False)
+    additions = means[means.variant == "additions"].groupby("feature_set", sort=False).head(1)
+    additions.to_csv(out / "develop_best_per_feature_set.csv", index=False)
+    # Per-patient table of the best configuration of every variant.
+    tables = []
+    for row in best.itertuples(index=False):
+        match = keyed[(keyed.variant == row.variant)]
+        for key in config_keys:
+            match = match[match[key] == getattr(row, key)]
+        tables.append(match[["case_id", "dice", "recall", "precision", "fp", "added", "rejected",
+                             "rejected_tumour"]].assign(variant=row.variant))
+    per_patient = pd.concat(tables).pivot(index="case_id", columns="variant", values=["dice", "precision", "recall"])
+    per_patient.to_csv(out / "develop_best_per_patient.csv")
+    pd.set_option("display.width", 200)
+    print("\nMejor configuracion por variante (LOPO, cortes piloto):")
+    print(best[["variant", "feature_set", "window_mm", "C", "threshold", "opening_mm", "min_area_mm2",
+                "component_C", "reject_threshold", "mean_dice", "mean_recall", "mean_precision",
+                "delta_dice", "delta_recall"]].round(4).to_string(index=False))
+    print("\nMejor de cada conjunto de caracteristicas (solo adiciones):")
+    print(additions[["feature_set", "window_mm", "C", "threshold", "opening_mm", "min_area_mm2", "mean_dice",
+                     "mean_recall", "delta_dice"]].round(4).to_string(index=False))
+    print("\nDice por paciente (mejor configuracion de cada variante):")
+    print(per_patient["dice"].round(3).to_string())
+
+
+# ---------------------------------------------------------------------------------------
+# freeze: pick the best variant by leave-one-patient-out mean Dice, refit on all patients
+# ---------------------------------------------------------------------------------------
+def _parse(value):
+    if isinstance(value, str):
+        if value in ("-", "nan", ""):
+            return None
+        try:
+            return float(value)
+        except ValueError:
+            return value
+    return None if pd.isna(value) else value
+
+
+def bundle_path(run_id: str) -> Path:
+    return run_dir(run_id) / "frozen_bundle.json"
+
+
+def freeze(run_id: str) -> Path:
+    manifest = load_manifest(run_id)
+    out = run_dir(run_id)
+    summary = pd.read_csv(out / "develop_summary.csv", dtype=str)
+    for key in ("mean_dice", "mean_recall", "mean_precision", "delta_dice"):
+        summary[key] = summary[key].astype(float)
+    best = summary.sort_values("mean_dice", ascending=False).iloc[0]
+    choice = {k: _parse(best[k]) for k in ("variant", "feature_set", "window_mm", "C", "threshold", "opening_mm",
+                                            "min_area_mm2", "component_C", "reject_threshold")}
+    variant = choice["variant"]
+    ids = [p["case_id"] for p in manifest["patients"]]
+    bundle = {"variant": variant, "baseline_config": manifest["baseline_config"], "source_run": run_id,
+              "dev_ids": ids, "selection": {"rule": "highest leave-one-patient-out mean Dice on pilot slices",
+                                            **choice, "mean_dice": float(best.mean_dice),
+                                            "mean_recall": float(best.mean_recall),
+                                            "mean_precision": float(best.mean_precision),
+                                            "delta_dice": float(best.delta_dice)},
+              "versions": versions(), "frozen": datetime.now(timezone.utc).isoformat()}
+    if variant != "baseline":
+        window = float(choice["window_mm"])
+        bundle["feature_config"] = FeatureConfig(window_mm=window).to_dict()
+        caches = {c: load_cache(_cache_path(run_id, window, c)) for c in ids}
+        if variant in ("additions", "refine"):
+            names = gc.FEATURE_SETS[choice["feature_set"]]
+            rng = np.random.default_rng(SEED)
+            parts = [training_rows(caches[c], prepare_slices(caches[c]), names, rng) for c in ids]
+            X, y = np.vstack([p[0] for p in parts]), np.concatenate([p[1] for p in parts])
+            bundle["model"] = gc.LinearModel.fit(X, y, names, C=float(choice["C"])).to_dict()
+            bundle["fusion"] = {"threshold": float(choice["threshold"]), "opening_mm": float(choice["opening_mm"]),
+                                "min_area_mm2": float(choice["min_area_mm2"])}
+            bundle["feature_set"] = choice["feature_set"]
+        if variant in ("reject", "refine"):
+            model, fill = _component_model(caches, ids, float(choice["component_C"]))
+            if model is None:
+                raise ValueError("Los componentes de desarrollo no tienen ambas clases: no se puede congelar.")
+            bundle["component_model"] = {"model": model.to_dict(), "fill": fill.tolist(),
+                                         "reject_threshold": float(choice["reject_threshold"])}
+    path = gc.save_bundle(bundle_path(run_id), bundle)
+    print(f"Congelado: variante {variant} -> {path}")
+    print(json.dumps(bundle["selection"], indent=2))
+    return path
+
+
+# ---------------------------------------------------------------------------------------
+# test: frozen variant vs baseline on whole volumes of unseen Task03 patients
+# ---------------------------------------------------------------------------------------
+N_TEST = 30
+
+
+def test_cases(source: Path, exclude: set[int], n: int) -> list[int]:
+    pool = sorted(set(list_cases(source)) - exclude)
+    rng = np.random.default_rng(SEED)
+    return sorted(int(c) for c in rng.choice(pool, size=min(n, len(pool)), replace=False))
+
+
+def test_case(case: int, data_dir: str, bundle_file: str) -> dict:
+    """Whole-volume 3D scores of one patient (every liver slice), baseline vs frozen variant."""
+    from psib.final.pipeline import predict_slice
+    start = time.perf_counter()
+    bundle = gc.load_bundle(Path(bundle_file))
+    cfg = bundle["baseline_config"]
+    data_dir = Path(data_dir)
+    labels3d = load_segmentation(case, data_dir)
+    shape, spacing = case_geometry(case, data_dir)
+    masks = gc.lesion_masks(labels3d, spacing)
+    depth = labels3d.shape[2]
+    liver_z = [int(z) for z in np.flatnonzero((labels3d > 0).any(axis=(0, 1)))]
+    del labels3d
+    counts = {f"{name}_{key}": 0 for name in ("baseline", "glcm")
+              for key in ("tp", "pred", "tp_scoped", "pred_scoped", "fp_scoped")}
+    counts.update(tumour_voxels=0, target_voxels=0, added=0, rejected=0, rejected_tumour=0)
+    zeros = None
+    baselines: dict[int, np.ndarray] = {}
+
+    def neighbour(z):
+        if z < 0 or z >= depth:
+            return None
+        return baselines.get(z, zeros)
+
+    def score(z, hu, labels, sp):
+        liver, tumour = labels > 0, labels == 2
+        target, ignore = masks.target[:, :, z], masks.ignore[:, :, z]
+        base = baselines[z]
+        result = gc.predict_with_context(hu, liver, sp, bundle, base, [neighbour(z - 1), neighbour(z + 1)])
+        counts["tumour_voxels"] += int(tumour.sum())
+        counts["target_voxels"] += int(target.sum())
+        counts["added"] += int(result["additions"].sum())
+        counts["rejected"] += int(result["rejected"].sum())
+        counts["rejected_tumour"] += int((result["rejected"] & tumour).sum())
+        for name, mask in (("baseline", base), ("glcm", result["mask"])):
+            counts[f"{name}_tp"] += int((mask & tumour).sum())
+            counts[f"{name}_pred"] += int(mask.sum())
+            scoped = gc.scoped_scores(mask, target, ignore)
+            counts[f"{name}_tp_scoped"] += scoped["tp"]
+            counts[f"{name}_pred_scoped"] += scoped["predicted"]
+            counts[f"{name}_fp_scoped"] += scoped["fp"]
+
+    pending = None
+    for z, hu, labels, sp in iter_case_slices(case, liver_z, data_dir):
+        liver = labels > 0
+        zeros = np.zeros(liver.shape, bool) if zeros is None else zeros
+        baselines[z] = predict_slice(hu, liver, cfg) if liver.any() else zeros
+        if pending is not None:
+            score(*pending)
+        pending = (z, hu, labels, sp)
+        for old in [k for k in baselines if k < z - 2]:
+            del baselines[old]
+    if pending is not None:
+        score(*pending)
+
+    row = {"case_id": case, "slices": len(liver_z), "seconds": round(time.perf_counter() - start, 1), **counts}
+    for name in ("baseline", "glcm"):
+        total = counts[f"{name}_pred"] + counts["tumour_voxels"]
+        row[f"{name}_dice"] = 1.0 if total == 0 else 2 * counts[f"{name}_tp"] / total
+        row[f"{name}_recall"] = counts[f"{name}_tp"] / counts["tumour_voxels"] if counts["tumour_voxels"] else np.nan
+        row[f"{name}_precision"] = counts[f"{name}_tp"] / counts[f"{name}_pred"] if counts[f"{name}_pred"] else np.nan
+        total = counts[f"{name}_pred_scoped"] + counts["target_voxels"]
+        row[f"{name}_dice_scoped"] = 1.0 if total == 0 else 2 * counts[f"{name}_tp_scoped"] / total
+    return row
+
+
+def run_test(run_id: str, source: Path, workers: int, n: int = N_TEST) -> Path:
+    from scipy.stats import wilcoxon
+    out = run_dir(run_id) / "test"
+    out.mkdir(parents=True, exist_ok=True)
+    bundle_file = bundle_path(run_id)
+    bundle = gc.load_bundle(bundle_file)
+    exclude = set(bundle["dev_ids"]) | set(list_cases(DEV_DATA))
+    cases = test_cases(source, exclude, n)
+    (out / "test_manifest.json").write_text(json.dumps(
+        {"cases": cases, "source": str(source), "excluded": sorted(exclude), "seed": SEED,
+         "bundle_sha256": bundle["sha256"], "variant": bundle["variant"],
+         "scope": "whole volume, every slice with reference liver; reference liver mask as ROI; "
+                  "no 3D post-processing"}, indent=2), encoding="utf-8")
+    print(f"Test: {len(cases)} pacientes {cases}\nVariante congelada: {bundle['variant']}", flush=True)
+    done = {}
+    partial = out / "test_per_case.csv"
+    if partial.is_file():   # resume
+        done = {int(r["case_id"]): r for r in pd.read_csv(partial).to_dict("records")}
+    todo = [c for c in cases if c not in done]
+    rows = list(done.values())
+    with ProcessPoolExecutor(max_workers=max(1, workers)) as pool:
+        futures = {pool.submit(test_case, c, str(source), str(bundle_file)): c for c in todo}
+        from concurrent.futures import as_completed
+        for future in as_completed(futures):
+            row = future.result()
+            rows.append(row)
+            pd.DataFrame(rows).sort_values("case_id").to_csv(partial, index=False)
+            print(f"  caso {row['case_id']:03d}: Dice {row['baseline_dice']:.3f} -> {row['glcm_dice']:.3f} "
+                  f"({row['slices']} cortes, {row['seconds']:.0f} s)", flush=True)
+    frame = pd.DataFrame(rows).sort_values("case_id")
+    frame.to_csv(partial, index=False)
+    with_tumour = frame[frame.tumour_voxels > 0]
+    lines = []
+    for label, column in (("Dice 3D (todo el tumor)", "dice"), ("Dice 3D (tumores >=10 mm, chicos ignorados)",
+                                                                 "dice_scoped"),
+                          ("Sensibilidad", "recall"), ("Precision", "precision")):
+        b, g = with_tumour[f"baseline_{column}"], with_tumour[f"glcm_{column}"]
+        line = {"metric": label, "baseline_mean": b.mean(), "glcm_mean": g.mean(), "delta": (g - b).mean(),
+                "baseline_median": b.median(), "glcm_median": g.median(),
+                "improved": int((g > b + 1e-9).sum()), "worse": int((g < b - 1e-9).sum())}
+        diff = (g - b).dropna()
+        line["wilcoxon_p"] = float(wilcoxon(diff).pvalue) if (diff.abs() > 1e-12).sum() >= 5 else np.nan
+        lines.append(line)
+    summary = pd.DataFrame(lines)
+    summary.to_csv(out / "test_summary.csv", index=False)
+    pd.set_option("display.width", 200)
+    print(f"\nPacientes con tumor: {len(with_tumour)} de {len(frame)}")
+    print(summary.round(4).to_string(index=False))
     return out
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=("manifest", "audit", "develop"))
-    parser.add_argument("--run-id", required=True)
+    parser.add_argument("command", choices=("build-devset", "manifest", "audit", "develop", "freeze", "test"))
+    parser.add_argument("--run-id", help="obligatorio salvo para build-devset")
     parser.add_argument("--data-dir", type=Path, default=DEV_DATA)
+    parser.add_argument("--source", type=Path, default=FULL_DATA, help="build-devset: carpeta Task03 completa")
+    parser.add_argument("--n-tumour", type=int, default=DEVSET_TUMOUR)
     parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument("--n-test", type=int, default=N_TEST)
     args = parser.parse_args()
     sys.stdout.reconfigure(errors="replace")
-    if args.command == "manifest":
+    if args.command != "build-devset" and not args.run_id:
+        parser.error("--run-id es obligatorio")
+    if args.command == "build-devset":
+        build_devset(args.data_dir.resolve(), args.source.resolve(), args.n_tumour)
+    elif args.command == "manifest":
         build_manifest(args.run_id, args.data_dir.resolve())
     elif args.command == "audit":
         audit(args.run_id)
-    else:
+    elif args.command == "develop":
         develop(args.run_id, max(1, args.workers))
+    elif args.command == "freeze":
+        freeze(args.run_id)
+    else:
+        run_test(args.run_id, args.source.resolve(), args.workers, args.n_test)
 
 
 if __name__ == "__main__":

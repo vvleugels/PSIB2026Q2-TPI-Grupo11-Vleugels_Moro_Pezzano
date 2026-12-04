@@ -25,7 +25,18 @@ from skimage.morphology import disk
 from psib.core.morphology3d import tumor_components_3d
 from psib.explore.glcm_features import FeatureConfig, local_glcm_features
 
-DEV_IDS = (3, 9, 57, 76, 94, 99, 101, 105, 117)
+DEV_IDS = (3, 9, 57, 76, 94, 99, 101, 105, 117)   # first development round (nine patients)
+
+
+def dev_ids(data_dir: Path) -> tuple[int, ...]:
+    """Development patients listed in ``<data_dir>/dataset.json`` (tumour + control cases);
+    the nine-patient list of the first round when the file has no ``development`` section."""
+    path = Path(data_dir) / "dataset.json"
+    if path.is_file():
+        development = json.loads(path.read_text(encoding="utf-8")).get("development")
+        if development:
+            return tuple(sorted(int(c) for c in development["tumourCases"] + development.get("controlCases", [])))
+    return DEV_IDS
 MIN_DIAMETER_MM = 10.0
 LESION_CONNECTIVITY = 26
 FEATURE_SETS = {
@@ -33,7 +44,13 @@ FEATURE_SETS = {
     "energy": ("energy",),
     "intensity_glcm": ("hu", "local_mean_hu", "local_std_hu",
                        "contrast", "homogeneity", "energy", "correlation", "entropy"),
+    "intensity_rel_glcm": ("hu_rel", "local_mean_rel", "local_std_hu", "border_mm",
+                           "contrast", "homogeneity", "energy", "correlation", "entropy"),
 }
+# Features of one baseline component (refine variant: keep or reject it).
+COMPONENT_FEATURES = ("log_area_mm2", "mean_hu", "std_hu", "mean_hu_rel", "mean_border_mm", "border_fraction",
+                      "eccentricity", "solidity", "contrast", "homogeneity", "energy", "correlation", "entropy",
+                      "support_3d")
 BUNDLE_SCHEMA = 1
 
 
@@ -131,6 +148,89 @@ def fuse(baseline: np.ndarray, probability: np.ndarray, liver: np.ndarray, valid
     mask = baseline | additions
     assert not (baseline & ~mask).any(), "a baseline pixel was removed"
     return {"mask": mask, "additions": additions & ~baseline, "candidates": candidates}
+
+
+# ---------------------------------------------------------------------------------------
+# Refine variant: reject false-positive baseline components (breaks "baseline survives")
+# ---------------------------------------------------------------------------------------
+def baseline_components(baseline: np.ndarray) -> tuple[np.ndarray, int]:
+    """8-connected components of a 2D baseline mask (same connectivity as the final method)."""
+    return ndimage.label(np.asarray(baseline, bool), structure=np.ones((3, 3), bool))
+
+
+def component_features(labels: np.ndarray, count: int, maps: Mapping[str, np.ndarray], spacing,
+                       neighbours: Sequence[np.ndarray | None] = ()) -> np.ndarray:
+    """One row per component (``COMPONENT_FEATURES`` order). ``maps`` are the full-size feature
+    maps of :func:`local_glcm_features`; ``neighbours`` are the baseline masks of slices z−1/z+1
+    (``None`` when that slice does not exist). No tumour label is used."""
+    from skimage.measure import regionprops
+    rows = np.full((count, len(COMPONENT_FEATURES)), np.nan)
+    if count == 0:
+        return rows
+    pixel_area = float(spacing[0]) * float(spacing[1])
+    edge_mm = 1.5 * float(np.mean(spacing[:2]))
+    index = np.arange(1, count + 1)
+
+    def mean_of(name):
+        values = np.nan_to_num(maps[name], nan=0.0)
+        finite = np.isfinite(maps[name])
+        totals = ndimage.sum(values, labels, index)
+        counts = ndimage.sum(finite, labels, index)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            return np.asarray(totals) / np.asarray(counts)
+
+    areas = np.asarray(ndimage.sum(np.ones_like(labels), labels, index)) * pixel_area
+    hu_mean = mean_of("hu")
+    hu_sq = np.asarray(ndimage.sum(np.nan_to_num(maps["hu"]) ** 2, labels, index)) / np.maximum(areas / pixel_area, 1)
+    border = np.nan_to_num(maps["border_mm"], nan=0.0)
+    columns = {
+        "log_area_mm2": np.log10(np.maximum(areas, 1e-6)),
+        "mean_hu": hu_mean,
+        "std_hu": np.sqrt(np.maximum(hu_sq - hu_mean ** 2, 0.0)),
+        "mean_hu_rel": mean_of("hu_rel"),
+        "mean_border_mm": mean_of("border_mm"),
+        "border_fraction": np.asarray(ndimage.mean((labels > 0) & (border <= edge_mm), labels, index)),
+    }
+    for name in ("contrast", "homogeneity", "energy", "correlation", "entropy"):
+        columns[name] = mean_of(name)
+    shapes = {region.label: region for region in regionprops(labels)}
+    columns["eccentricity"] = np.array([shapes[i].eccentricity for i in index])
+    columns["solidity"] = np.array([shapes[i].solidity for i in index])
+    available = [n for n in neighbours if n is not None]
+    if available:
+        overlap = np.mean([np.asarray(ndimage.mean(np.asarray(n, bool), labels, index)) for n in available], axis=0)
+    else:
+        overlap = np.zeros(count)
+    columns["support_3d"] = overlap
+    for j, name in enumerate(COMPONENT_FEATURES):
+        rows[:, j] = columns[name]
+    return rows
+
+
+def component_labels(labels: np.ndarray, count: int, target: np.ndarray, ignore: np.ndarray) -> np.ndarray:
+    """Training label per component: 1 = keep (≥ 50 % on tumour), 0 = reject (< 10 %), −1 = left
+    out (in between, or lying more on ignored small lesions than on target lesions)."""
+    if count == 0:
+        return np.zeros(0, int)
+    index = np.arange(1, count + 1)
+    on_target = np.asarray(ndimage.mean(np.asarray(target, bool), labels, index))
+    on_ignore = np.asarray(ndimage.mean(np.asarray(ignore, bool), labels, index))
+    on_tumour = on_target + on_ignore
+    result = np.full(count, -1)
+    result[on_tumour < 0.10] = 0
+    result[(on_tumour >= 0.50) & (on_target >= on_ignore)] = 1
+    return result
+
+
+def refine(baseline: np.ndarray, labels: np.ndarray, keep_probability: np.ndarray, reject_threshold: float,
+           additions: np.ndarray | None = None) -> dict[str, np.ndarray]:
+    """``(baseline − components with P(keep) < reject_threshold) ∪ additions``; whole components only."""
+    baseline = np.asarray(baseline, bool)
+    rejected_ids = np.flatnonzero(np.asarray(keep_probability) < reject_threshold) + 1
+    rejected = np.isin(labels, rejected_ids) & baseline
+    kept = baseline & ~rejected
+    added = np.zeros_like(baseline) if additions is None else np.asarray(additions, bool) & ~baseline
+    return {"mask": kept | added, "rejected": rejected, "additions": added}
 
 
 # ---------------------------------------------------------------------------------------
@@ -237,16 +337,44 @@ def load_bundle(path: Path) -> dict:
     return bundle
 
 
-def predict_hybrid(hu: np.ndarray, liver: np.ndarray, spacing, bundle: Mapping[str, Any]) -> dict[str, np.ndarray]:
-    """Baseline (final method) plus classifier additions for one slice."""
+def predict_with_context(hu: np.ndarray, liver: np.ndarray, spacing, bundle: Mapping[str, Any],
+                         baseline: np.ndarray, neighbours: Sequence[np.ndarray | None] = ()) -> dict[str, np.ndarray]:
+    """Frozen variant on one slice, given its baseline and the baselines of slices z−1/z+1
+    (``None`` outside the volume). Variants: ``baseline``, ``additions`` (baseline survives),
+    ``reject`` (drop baseline components with P(keep) < threshold) and ``refine`` (both)."""
+    liver = np.asarray(liver, bool)
+    baseline = np.asarray(baseline, bool)
+    variant = bundle.get("variant", "additions")
+    use_pixels = variant in ("additions", "refine")
+    use_components = variant in ("reject", "refine") and baseline.any()
+    empty = np.zeros_like(baseline)
+    if variant == "baseline" or not liver.any() or not (use_pixels or use_components):
+        return {"baseline": baseline, "mask": baseline.copy(), "additions": empty, "rejected": empty}
+    features = local_glcm_features(hu, liver, spacing, FeatureConfig.from_dict(bundle["feature_config"]))
+    additions = empty
+    if use_pixels:
+        probability = probability_map(features, LinearModel.from_dict(bundle["model"]), liver)
+        additions = fuse(baseline, probability, liver, features.valid, spacing,
+                         FusionConfig(**bundle["fusion"]))["additions"]
+    if not use_components:
+        return {"baseline": baseline, "mask": baseline | additions, "additions": additions, "rejected": empty}
+    labels, count = baseline_components(baseline)
+    X = component_features(labels, count, features.features, spacing, neighbours)
+    component = bundle["component_model"]
+    fill = np.asarray(component["fill"], float)
+    keep = LinearModel.from_dict(component["model"]).probability(np.where(np.isfinite(X), X, fill))
+    result = refine(baseline, labels, keep, float(component["reject_threshold"]), additions)
+    return {"baseline": baseline, **result}
+
+
+def predict_hybrid(hu: np.ndarray, liver: np.ndarray, spacing, bundle: Mapping[str, Any],
+                   neighbours: Sequence[np.ndarray | None] = ()) -> dict[str, np.ndarray]:
+    """Baseline (final method) plus the frozen variant for one slice. Without ``neighbours`` the
+    components' 3D support is 0, so volume callers should use :func:`predict_with_context`."""
     from psib.final.pipeline import predict_slice
     liver = np.asarray(liver, bool)
     baseline = predict_slice(hu, liver, bundle["baseline_config"])
-    features = local_glcm_features(hu, liver, spacing, FeatureConfig.from_dict(bundle["feature_config"]))
-    model = LinearModel.from_dict(bundle["model"])
-    probability = probability_map(features, model, liver)
-    fused = fuse(baseline, probability, liver, features.valid, spacing, FusionConfig(**bundle["fusion"]))
-    return {"baseline": baseline, "probability": probability, "valid": features.valid, **fused}
+    return predict_with_context(hu, liver, spacing, bundle, baseline, neighbours)
 
 
 def bundle_predictor(bundle_path) -> Any:

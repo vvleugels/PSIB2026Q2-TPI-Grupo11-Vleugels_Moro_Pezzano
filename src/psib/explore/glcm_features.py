@@ -24,7 +24,10 @@ from psib.core.preprocessing import normalize_slice_hu
 
 TEXTURE_NAMES = ("contrast", "homogeneity", "energy", "correlation", "entropy")
 INTENSITY_NAMES = ("hu", "local_mean_hu", "local_std_hu")
-FEATURE_NAMES = INTENSITY_NAMES + TEXTURE_NAMES
+# Patient/slice-relative intensity (HU minus the median HU of the slice's liver) and the
+# distance to the liver border, which separates partial-volume darkening at the edge.
+CONTEXT_NAMES = ("hu_rel", "local_mean_rel", "border_mm")
+FEATURE_NAMES = INTENSITY_NAMES + TEXTURE_NAMES + CONTEXT_NAMES
 ANGLES = (0.0, np.pi / 4, np.pi / 2, 3 * np.pi / 4)
 
 
@@ -166,7 +169,9 @@ def local_glcm_features(hu: np.ndarray, liver: np.ndarray, spacing, config: Feat
         ct = slice(cs.start + dc, cs.stop + dc)
         valid[rs, cs] = mask[rs, cs] & mask[rt, ct]
         partner[rs, cs] = quantized[rt, ct]
-        a = np.where(valid, quantized, 0).astype(np.float64)
+        if not valid.any():  # tiny/thin liver: no pair for this offset anywhere, it contributes nothing
+            continue
+        a =np.where(valid, quantized, 0).astype(np.float64)
         b = np.where(valid, partner, 0).astype(np.float64)
         diff2 = (a - b) ** 2
         def box_sum(values, shift=(dr, dc)):
@@ -223,5 +228,10 @@ def local_glcm_features(hu: np.ndarray, liver: np.ndarray, spacing, config: Feat
     features["hu"][box] = np.where(region, clipped, np.nan)
     features["local_mean_hu"][box] = np.where(region, mean, np.nan)
     features["local_std_hu"][box] = np.where(region, std, np.nan)
+    median = float(np.median(clipped[region]))
+    features["hu_rel"][box] = np.where(region, clipped - median, np.nan)
+    features["local_mean_rel"][box] = np.where(region, mean - median, np.nan)
+    border = ndimage.distance_transform_edt(np.pad(region, 1), sampling=tuple(float(s) for s in spacing[:2]))
+    features["border_mm"][box] = np.where(region, border[1:-1, 1:-1], np.nan)
     valid_full[box] = region & (pairs_total >= config.min_pairs)
     return SliceFeatures(features, valid_full, window, distance, offsets)

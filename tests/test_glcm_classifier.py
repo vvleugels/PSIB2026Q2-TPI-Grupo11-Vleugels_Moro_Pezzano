@@ -162,6 +162,80 @@ class ModelAndBundleTests(unittest.TestCase):
         self.assertTrue(yaml.safe_dump(bundle))
 
 
+class RefineTests(unittest.TestCase):
+    def setUp(self):
+        self.baseline = np.zeros((30, 30), bool)
+        self.baseline[2:6, 2:6] = True            # component 1: on a tumour
+        self.baseline[20:24, 20:24] = True        # component 2: false positive
+        self.labels, self.count = gc.baseline_components(self.baseline)
+
+    def test_removes_whole_components_and_adds_only_additions(self):
+        additions = np.zeros((30, 30), bool)
+        additions[10:12, 10:12] = True
+        keep = np.array([0.9, 0.1])
+        result = gc.refine(self.baseline, self.labels, keep, 0.3, additions)
+        self.assertTrue(result["mask"][3, 3] and not result["mask"][21, 21] and result["mask"][11, 11])
+        self.assertFalse((result["mask"] & ~(self.baseline | additions)).any())
+        np.testing.assert_array_equal(result["rejected"], self.labels == 2)
+
+    def test_threshold_zero_is_the_baseline(self):
+        result = gc.refine(self.baseline, self.labels, np.array([0.01, 0.0]), 0.0)
+        np.testing.assert_array_equal(result["mask"], self.baseline)
+
+    def test_component_labels_ignore_small_lesions(self):
+        target = np.zeros((30, 30), bool)
+        target[2:6, 2:6] = True
+        ignore = np.zeros((30, 30), bool)
+        ignore[20:24, 20:23] = True               # FP component mostly on an ignored small lesion
+        np.testing.assert_array_equal(gc.component_labels(self.labels, self.count, target, ignore), [1, -1])
+        np.testing.assert_array_equal(gc.component_labels(self.labels, self.count, target, ignore & False), [1, 0])
+
+    def test_component_features_shape_and_support(self):
+        rng = np.random.default_rng(0)
+        liver = np.ones((30, 30), bool)
+        features = local_glcm_features(rng.normal(60, 20, (30, 30)), liver, (1, 1), FeatureConfig(window_mm=5))
+        rows = gc.component_features(self.labels, self.count, features.features, (1, 1),
+                                     [self.baseline, None])
+        self.assertEqual(rows.shape, (2, len(gc.COMPONENT_FEATURES)))
+        support = rows[:, gc.COMPONENT_FEATURES.index("support_3d")]
+        np.testing.assert_allclose(support, [1.0, 1.0])
+
+    def test_relative_hu_maps_and_dev_ids(self):
+        hu = np.random.default_rng(2).normal(80, 25, (30, 30))
+        liver = np.zeros((30, 30), bool)
+        liver[5:25, 5:25] = True
+        features = local_glcm_features(hu, liver, (1, 1), FeatureConfig(window_mm=5))
+        clipped = np.clip(hu, -100, 250)
+        np.testing.assert_allclose(features.features["hu_rel"][liver], clipped[liver] - np.median(clipped[liver]))
+        self.assertAlmostEqual(features.features["border_mm"][5, 15], 1.0)
+        import json
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, "dataset.json").write_text(json.dumps(
+                {"development": {"tumourCases": [9, 3], "controlCases": [105]}}), encoding="utf-8")
+            self.assertEqual(gc.dev_ids(Path(directory)), (3, 9, 105))
+            self.assertEqual(gc.dev_ids(Path(directory) / "missing"), gc.DEV_IDS)
+
+    def _component_bundle(self, intercept, variant="reject"):
+        n = len(gc.COMPONENT_FEATURES)
+        model = gc.LinearModel(gc.COMPONENT_FEATURES, np.zeros(n), np.ones(n), np.zeros(n), intercept)
+        return {"variant": variant, "feature_config": FeatureConfig(window_mm=5).to_dict(),
+                "component_model": {"model": model.to_dict(), "fill": [0.0] * n, "reject_threshold": 0.5}}
+
+    def test_predict_with_context_variants(self):
+        hu = np.random.default_rng(4).normal(80, 20, (30, 30))
+        liver = np.ones((30, 30), bool)
+        reject_all = gc.predict_with_context(hu, liver, (1, 1), self._component_bundle(-10.0), self.baseline,
+                                             [None, self.baseline])
+        self.assertFalse(reject_all["mask"].any())
+        np.testing.assert_array_equal(reject_all["rejected"], self.baseline)
+        keep_all = gc.predict_with_context(hu, liver, (1, 1), self._component_bundle(10.0), self.baseline)
+        np.testing.assert_array_equal(keep_all["mask"], self.baseline)
+        same = gc.predict_with_context(hu, liver, (1, 1), {"variant": "baseline"}, self.baseline)
+        np.testing.assert_array_equal(same["mask"], self.baseline)
+        empty = gc.predict_with_context(hu, liver, (1, 1), self._component_bundle(-10.0), self.baseline & False)
+        self.assertFalse(empty["mask"].any())
+
+
 class FoldTests(unittest.TestCase):
     def test_leave_one_patient_out(self):
         from sklearn.model_selection import LeaveOneGroupOut
