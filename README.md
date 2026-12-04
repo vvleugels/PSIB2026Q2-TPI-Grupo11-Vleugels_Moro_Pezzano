@@ -132,6 +132,10 @@ El clasificador supervisado GLCM aditivo tiene un flujo separado de desarrollo,
 congelado y evaluación por paciente. Ver [GLCM_IMPLEMENTATION.md](GLCM_IMPLEMENTATION.md)
 para comandos, resultados y reglas de exclusión de tumores de referencia menores de 10 mm.
 
+El modelo U-Net experimental se entrena desde cero y puede reemplazar la máscara
+base, incluyendo la eliminación de falsos positivos. Ver [TRAINING.md](TRAINING.md)
+para preparar `data/trainingDB`, separar pacientes y entrenar/evaluar sin pesos preentrenados.
+
 **Laboratorio de imágenes.** Se elige un caso y un corte; arriba aparece la
 **tira de etapas** (original, ventana, suavizado, realce, bordes, umbral,
 morfología y resultado). Al hacer clic en una etapa se agranda y a la
