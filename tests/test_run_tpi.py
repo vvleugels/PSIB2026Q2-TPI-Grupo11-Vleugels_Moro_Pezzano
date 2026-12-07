@@ -1,5 +1,6 @@
 """Checks for the shared workflow behind the Windows launcher."""
 from datetime import datetime
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -7,6 +8,7 @@ from unittest.mock import patch
 
 import nibabel as nib
 import numpy as np
+import pandas as pd
 import yaml
 
 from scripts import run_tpi as launcher
@@ -100,6 +102,33 @@ class RunTPITests(unittest.TestCase):
             with self.assertRaisesRegex(FileExistsError, "next second"):
                 launcher.run_tpi(self.config)
             select.assert_not_called()
+
+    def test_all_flag_runs_every_liver_slice_without_selection(self):
+        self.config.write_text(yaml.safe_dump({
+            "data_dir": "configured", "output_dir": "custom-results",
+            "selection": {"n_cases": 131, "slices_per_case": 3, "min_tumor_pixels": 1},
+            "segmentation": {"min_area": 0},
+        }))
+        self.data.mkdir(parents=True)
+        ct = np.full((9, 9, 4), 60, dtype=np.int16)
+        labels = np.zeros_like(ct, dtype=np.uint8)
+        labels[1:8, 1:8, :3] = 1          # slice 3 has no liver: not evaluated
+        labels[3:5, 3:5, 1] = 2           # tumour only on slice 1
+        ct[labels == 2] = 0
+        nib.save(nib.Nifti1Image(ct, np.eye(4)), self.data / "volume-1.nii.gz")
+        nib.save(nib.Nifti1Image(labels, np.eye(4)), self.data / "segmentation-1.nii.gz")
+        result = launcher.run_tpi(self.config, all_slices=True)
+        per_slice = pd.read_csv(result / "metrics_per_slice.csv")
+        self.assertEqual(per_slice.slice_index.tolist(), [0, 1, 2])
+        self.assertEqual(len(pd.read_csv(result / "selected_cases_slices.csv")), 3)
+        self.assertFalse(list(result.rglob("*.png")))
+        output = self.root / "custom-results"
+        self.assertTrue((output / "selected_all_liver_slices.csv").is_file())
+        self.assertFalse((output / "selected_cases_slices.csv").exists())   # the 2D sample is left alone
+        tumor = pd.read_csv(result / "metrics_per_case_tumor_slices.csv")
+        self.assertEqual(int(tumor.n_slices.iloc[0]), 1)
+        self.assertIn("Whole volumes", json.loads((result / "run.json").read_text())["interpretation"])
+        self.assertEqual(json.loads((result / "run.json").read_text())["status"], "completed")
 
     def test_local_config_fallback_end_to_end(self):
         self.save_data(self.fallback)

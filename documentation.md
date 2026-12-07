@@ -74,8 +74,8 @@ viejas `scripts/<nombre>.py` siguen funcionando como atajos a las nuevas.
 
 | Script | Función y requisitos |
 | --- | --- |
-| `run_tpi.py` | Selecciona cortes y ejecuta el flujo principal con un ID temporal nuevo. |
-| `select_slices_2d.py` | Genera la selección estratificada (lee cada máscara una sola vez). |
+| `run_tpi.py` | Selecciona cortes y ejecuta el flujo principal con un ID temporal nuevo; `--all` evalúa todos los casos y todos los cortes con hígado, sin selección. |
+| `select_slices_2d.py` | Genera la selección estratificada (lee cada máscara una sola vez); `--all` lista todos los cortes con hígado en `selected_all_liver_slices.csv`. |
 | `run_segmentation.py` | Segmenta una selección existente con el método final; `--run-id` obligatorio. |
 | `analyze_lesion_sizes_2d.py` | Cobertura y Dice por lesión de tumores medianos y grandes de una corrida 2D. |
 | `extract_features.py` | Geometría y GLCM en regiones de referencia; `--levels 8 16 32` evalúa sensibilidad a cuantización. |

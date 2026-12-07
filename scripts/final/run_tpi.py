@@ -19,9 +19,15 @@ from scripts.final.run_segmentation import run_experiment
 from scripts.final.select_slices_2d import select_2d
 
 
-def run_tpi(config_path: str | Path = ROOT / "config.yaml") -> Path:
-    """Use configured data, falling back to the local selected database."""
+def run_tpi(config_path: str | Path = ROOT / "config.yaml", *, all_slices: bool = False) -> Path:
+    """Use configured data, falling back to the local selected database.
+
+    ``all_slices=True`` (``--all``) skips the selection: every case and every slice with
+    reference liver, same as ``selection.scope: all`` in the config.
+    """
     cfg = load_config(config_path)
+    if all_slices:
+        cfg.setdefault("selection", {})["scope"] = "all"
     configured = Path(cfg["data_dir"])
     fallback = ROOT / "data" / "Selected_database"
     if not list_cases(configured):
@@ -35,7 +41,7 @@ def run_tpi(config_path: str | Path = ROOT / "config.yaml") -> Path:
         # The fallback subset is small; cap the requested sample instead of failing selection.
         available = len(list_cases(fallback))
         selection = cfg.setdefault("selection", {})
-        for key in ("n_cases", "candidate_pool_size"):
+        for key in (() if selection.get("scope") == "all" else ("n_cases", "candidate_pool_size")):
             if int(selection.get(key, available)) > available:
                 print(f"WARNING: selection.{key}={selection[key]} exceeds the {available} fallback cases; "
                       f"using {available}.", flush=True)
@@ -52,7 +58,8 @@ def run_tpi(config_path: str | Path = ROOT / "config.yaml") -> Path:
     with tempfile.TemporaryDirectory(prefix="tpi-config-") as directory:
         path = Path(directory) / "config.yaml"
         path.write_text(yaml.safe_dump(effective), encoding="utf-8")
-        print("Selecting 2D slices...", flush=True)
+        print("Listing every liver slice (no selection)..." if cfg.get("selection", {}).get("scope") == "all"
+              else "Selecting 2D slices...", flush=True)
         select_2d(path)
         print(f"Running baseline segmentation ({run_id})...", flush=True)
         result = run_experiment(path, run_id)
@@ -63,9 +70,11 @@ def run_tpi(config_path: str | Path = ROOT / "config.yaml") -> Path:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=ROOT / "config.yaml")
+    parser.add_argument("--all", action="store_true",
+                        help="sin selección: todos los casos y todos los cortes con hígado")
     args = parser.parse_args()
     try:
-        run_tpi(args.config)
+        run_tpi(args.config, all_slices=args.all)
     except (OSError, ValueError, RuntimeError) as exc:
         parser.exit(1, f"Error: {exc}\n")
 

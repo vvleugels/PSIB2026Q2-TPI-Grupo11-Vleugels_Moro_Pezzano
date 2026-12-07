@@ -93,6 +93,17 @@ agregar `selection.case_ids: [3, 9]`: esta lista prevalece sobre `n_cases`.
 Para evaluar todos los disponibles, quitar esa lista y establecer su cantidad.
 No se reduce automáticamente un pedido de 131 casos si faltan datos.
 
+**Sin selección (volúmenes completos).** `python scripts/final/run_tpi.py --all`
+(o `selection.scope: all` en la configuración) aplica el método a todos los casos de
+`data_dir` y a todos sus cortes con hígado de referencia, ignorando `n_cases`,
+`case_ids` y `slices_per_case`. Los cortes sin hígado se omiten porque el método
+solo segmenta dentro de la máscara hepática. El Dice por caso suma los píxeles de
+todos esos cortes (Dice 3D sobre los cortes con hígado); `summary_tumor_slices.csv`
+repite la cuenta solo con los cortes con al menos `min_tumor_pixels` de tumor, la
+misma regla de la selección 2D. No se guardan figuras ni máscaras por corte. La
+lista de cortes va a `selected_all_liver_slices.csv`, así que la selección 2D
+habitual (`selected_cases_slices.csv`) no se pisa.
+
 `config.yaml` contiene solo el flujo final. Lo exploratorio (CLAHE, operadores
 de bordes, detectores, umbral global/estadístico) está en
 `config/explore/lab.yaml`, que empieza con `extends: ../../config.yaml`: hereda
@@ -128,9 +139,12 @@ pasar de uno a otro en cualquier momento.
    procesos en paralelo), tablas por caso y superficies.
 6. **Extras**: texturas GLCM, compresión y reconstrucción simulada.
 
-El clasificador supervisado GLCM aditivo tiene un flujo separado de desarrollo,
-congelado y evaluación por paciente. Ver [GLCM_IMPLEMENTATION.md](GLCM_IMPLEMENTATION.md)
-para comandos, resultados y reglas de exclusión de tumores de referencia menores de 10 mm.
+El clasificador supervisado GLCM tiene un flujo separado de desarrollo,
+congelado y evaluación por paciente. Puede agregar regiones al resultado del método
+final o descartar componentes que considera falsos positivos; la variante con
+descarte fue la elegida y se evaluó en 30 pacientes no vistos. Ver
+[GLCM_IMPLEMENTATION.md](GLCM_IMPLEMENTATION.md) para comandos, resultados y reglas
+de exclusión de tumores de referencia menores de 10 mm.
 
 **Laboratorio de imágenes.** Se elige un caso y un corte; arriba aparece la
 **tira de etapas** (original, ventana, suavizado, realce, bordes, umbral,

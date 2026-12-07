@@ -16,9 +16,58 @@ from psib.core.config import load_config
 from psib.core.data_io import case_spacing, list_cases, load_segmentation
 from psib.core.dataset import select_slice_records
 
+SCOPES = ('sample', 'all')
+
+
+def selection_scope(cfg) -> str:
+    """'sample' (default): a few reference-chosen slices per case. 'all': every case, every liver slice."""
+    scope = str(cfg.get('selection', {}).get('scope', 'sample')).lower()
+    if scope not in SCOPES:
+        raise ValueError(f'selection.scope debe ser uno de {SCOPES}.')
+    return scope
+
+
+def selection_file(cfg) -> Path:
+    """The 'all' scope writes its own file so the small 2D selection used by other steps survives."""
+    name = 'selected_all_liver_slices.csv' if selection_scope(cfg) == 'all' else 'selected_cases_slices.csv'
+    return Path(cfg['_output_dir']) / name
+
+
+def select_all(cfg):
+    """No selection: every case in data_dir and every axial slice with reference liver.
+
+    Slices without liver are left out because the method only segments inside the liver
+    mask: there the prediction and the tumour reference are both empty.
+    """
+    min_tumor = int(cfg.get('selection', {}).get('min_tumor_pixels', 20))
+    rows = []
+    for rank, case_id in enumerate(list_cases(cfg['data_dir']), 1):
+        segmentation = load_segmentation(case_id, cfg['data_dir'])
+        tumor_counts = np.count_nonzero(segmentation == 2, axis=(0, 1))
+        liver_counts = np.count_nonzero(segmentation > 0, axis=(0, 1))
+        depth = segmentation.shape[2]
+        del segmentation
+        spacing_z = case_spacing(case_id, cfg['data_dir'])[2] or 1.0
+        liver_slices = [int(k) for k in np.flatnonzero(liver_counts)]
+        for k in liver_slices:
+            rows.append({'selection_rank': rank, 'case_id': case_id, 'slice_index': k, 'seed': None,
+                         'selection_criteria': 'no selection: every slice with reference liver',
+                         'slice_role': 'tumor' if tumor_counts[k] >= min_tumor else 'liver',
+                         'tumor_area_px': int(tumor_counts[k]), 'liver_area_px': int(liver_counts[k]),
+                         'slice_position_mm': k * spacing_z})
+        print(f'Sin selección: caso {case_id}, {len(liver_slices)} de {depth} cortes con hígado', flush=True)
+    if not rows:
+        raise ValueError('No hay cortes con hígado en data_dir.')
+    path = selection_file(cfg)
+    pd.DataFrame(rows).to_csv(path, index=False)
+    print(f'Saved {len(rows)} liver slices of {rows[-1]["selection_rank"]} cases to {path}', flush=True)
+    return path
+
 
 def select_2d(config_path):
     cfg = load_config(config_path)
+    if selection_scope(cfg) == 'all':
+        return select_all(cfg)
     settings = cfg.get('selection', {})
     available = list_cases(cfg['data_dir'])
     n_cases = int(settings.get('n_cases', 10))
@@ -76,7 +125,7 @@ def select_2d(config_path):
                          'tumor_area_px': row['tumor_area_px'], 'liver_area_px': row['liver_area_px'],
                          'slice_position_mm': k * (spacing_z or 1.0)})
         print(f'Selección 2D: caso {case_id}, cortes {[r["slice_index"] for r in selected]}', flush=True)
-    path = Path(cfg['_output_dir']) / 'selected_cases_slices.csv'
+    path = selection_file(cfg)
     pd.DataFrame(rows).to_csv(path, index=False)
     print(f'Saved {len(rows)} selected slices to {path}', flush=True)
     return path
@@ -85,8 +134,15 @@ def select_2d(config_path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, default=ROOT / 'config.yaml')
+    parser.add_argument('--all', action='store_true',
+                        help='sin selección: todos los casos y todos los cortes con hígado')
     args = parser.parse_args()
-    select_2d(args.config)
+    if args.all:
+        cfg = load_config(args.config)
+        cfg.setdefault('selection', {})['scope'] = 'all'
+        select_all(cfg)
+    else:
+        select_2d(args.config)
 
 
 if __name__ == '__main__':

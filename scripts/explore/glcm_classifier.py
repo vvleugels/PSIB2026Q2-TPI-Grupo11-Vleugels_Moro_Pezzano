@@ -738,6 +738,7 @@ def freeze_best(run_id: str) -> Path:
 # test: frozen variant vs baseline on whole volumes of unseen Task03 patients
 # ---------------------------------------------------------------------------------------
 N_TEST = 30
+MIN_TUMOUR_PX = 20   # same slice rule as scripts/final/select_slices_2d.py (min_tumor_pixels)
 
 
 def test_cases(source: Path, exclude: set[int], n: int) -> list[int]:
@@ -760,8 +761,10 @@ def test_case(case: int, data_dir: str, bundle_file: str) -> dict:
     liver_z = [int(z) for z in np.flatnonzero((labels3d > 0).any(axis=(0, 1)))]
     del labels3d
     counts = {f"{name}_{key}": 0 for name in ("baseline", "glcm")
-              for key in ("tp", "pred", "tp_scoped", "pred_scoped", "fp_scoped")}
-    counts.update(tumour_voxels=0, target_voxels=0, added=0, rejected=0, rejected_tumour=0)
+              for key in ("tp", "pred", "tp_scoped", "pred_scoped", "fp_scoped", "tp_2d", "pred_2d")}
+    counts.update(tumour_voxels=0, target_voxels=0, added=0, rejected=0, rejected_tumour=0,
+                  tumour_slices=0, tumour_2d=0)
+    slice_dice = {"baseline": [], "glcm": []}
     zeros = None
     baselines: dict[int, np.ndarray] = {}
 
@@ -780,6 +783,10 @@ def test_case(case: int, data_dir: str, bundle_file: str) -> dict:
         counts["added"] += int(result["additions"].sum())
         counts["rejected"] += int(result["rejected"].sum())
         counts["rejected_tumour"] += int((result["rejected"] & tumour).sum())
+        on_tumour_slice = int(tumour.sum()) >= MIN_TUMOUR_PX   # slices the 2D report would pick from
+        if on_tumour_slice:
+            counts["tumour_slices"] += 1
+            counts["tumour_2d"] += int(tumour.sum())
         for name, mask in (("baseline", base), ("glcm", result["mask"])):
             counts[f"{name}_tp"] += int((mask & tumour).sum())
             counts[f"{name}_pred"] += int(mask.sum())
@@ -787,6 +794,11 @@ def test_case(case: int, data_dir: str, bundle_file: str) -> dict:
             counts[f"{name}_tp_scoped"] += scoped["tp"]
             counts[f"{name}_pred_scoped"] += scoped["predicted"]
             counts[f"{name}_fp_scoped"] += scoped["fp"]
+            if on_tumour_slice:
+                tp, pred = int((mask & tumour).sum()), int(mask.sum())
+                counts[f"{name}_tp_2d"] += tp
+                counts[f"{name}_pred_2d"] += pred
+                slice_dice[name].append(2 * tp / (pred + int(tumour.sum())))
 
     pending = None
     for z, hu, labels, sp in iter_case_slices(case, liver_z, data_dir):
@@ -809,6 +821,10 @@ def test_case(case: int, data_dir: str, bundle_file: str) -> dict:
         row[f"{name}_precision"] = counts[f"{name}_tp"] / counts[f"{name}_pred"] if counts[f"{name}_pred"] else np.nan
         total = counts[f"{name}_pred_scoped"] + counts["target_voxels"]
         row[f"{name}_dice_scoped"] = 1.0 if total == 0 else 2 * counts[f"{name}_tp_scoped"] / total
+        # 2D, like the report: only slices with >= MIN_TUMOUR_PX tumour pixels
+        total = counts[f"{name}_pred_2d"] + counts["tumour_2d"]
+        row[f"{name}_dice_2d_pooled"] = 2 * counts[f"{name}_tp_2d"] / total if total else np.nan
+        row[f"{name}_dice_2d_slice_mean"] = float(np.mean(slice_dice[name])) if slice_dice[name] else np.nan
     return row
 
 
@@ -839,7 +855,8 @@ def run_test(run_id: str, source: Path, workers: int, n: int = N_TEST) -> Path:
             row = future.result()
             rows.append(row)
             pd.DataFrame(rows).sort_values("case_id").to_csv(partial, index=False)
-            print(f"  caso {row['case_id']:03d}: Dice {row['baseline_dice']:.3f} -> {row['glcm_dice']:.3f} "
+            print(f"  caso {row['case_id']:03d}: Dice {row['baseline_dice']:.3f} -> {row['glcm_dice']:.3f}, 2D {row['baseline_dice_2d_pooled']:.3f} -> "
+                  f"{row['glcm_dice_2d_pooled']:.3f} "
                   f"({row['slices']} cortes, {row['seconds']:.0f} s)", flush=True)
     frame = pd.DataFrame(rows).sort_values("case_id")
     frame.to_csv(partial, index=False)
@@ -847,6 +864,8 @@ def run_test(run_id: str, source: Path, workers: int, n: int = N_TEST) -> Path:
     lines = []
     for label, column in (("Dice 3D (todo el tumor)", "dice"), ("Dice 3D (tumores >=10 mm, chicos ignorados)",
                                                                  "dice_scoped"),
+                          ("Dice 2D (cortes con tumor, pixeles sumados por paciente)", "dice_2d_pooled"),
+                          ("Dice 2D (promedio por corte con tumor)", "dice_2d_slice_mean"),
                           ("Sensibilidad", "recall"), ("Precision", "precision")):
         b, g = with_tumour[f"baseline_{column}"], with_tumour[f"glcm_{column}"]
         line = {"metric": label, "baseline_mean": b.mean(), "glcm_mean": g.mean(), "delta": (g - b).mean(),

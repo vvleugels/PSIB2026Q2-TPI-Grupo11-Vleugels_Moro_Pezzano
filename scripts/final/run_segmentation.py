@@ -35,6 +35,7 @@ from psib.core.metrics import dice_score, iou_score, reference_coverage
 from psib.core.preprocessing import normalize_slice_hu, prepare_enhanced_slice
 from psib.core.segmentation import _validate_settings, segment_slice
 from psib.final.pipeline import ensure_final_config
+from scripts.final.select_slices_2d import selection_file, selection_scope
 
 
 COUNT_COLUMNS = ["pred_area", "reference_area", "intersection", "union"]
@@ -258,9 +259,15 @@ def run_experiment(config_path, run_id, sweep=False, *, predictor=None):
         effective["preprocessing_scope"] = "liver"
         effective["segmentation"] = _validate_settings(cfg.get("segmentation", {}))
         (out / "effective_config.yaml").write_text(yaml.safe_dump(effective, sort_keys=False), encoding="utf-8")
-        source = Path(cfg["_output_dir"]) / "selected_cases_slices.csv"
+        whole_volumes = selection_scope(cfg) == "all"
+        if whole_volumes:
+            state["interpretation"] = ("Whole volumes without selection: every slice with reference liver "
+                                       "of every case. Per-case scores pool those slices (3D Dice over the "
+                                       "liver slices). No per-slice figures are exported.")
+            _write_status(out, state)
+        source = selection_file(cfg)
         selected = read_selection(source)
-        shutil.copyfile(source, out / source.name)
+        shutil.copyfile(source, out / "selected_cases_slices.csv")
         pd.DataFrame([record]).to_csv(out / "configurations.csv", index=False)
         window = cfg.get("preprocessing", {}).get("hu_window", {})
         title = processed_image_title(cfg)
@@ -279,6 +286,8 @@ def run_experiment(config_path, run_id, sweep=False, *, predictor=None):
                 prediction = (predictor(hu, liver, spacing) if custom_predictor
                               else segment_slice(image, liver, settings))
                 rows.append(slice_row(cid, case_id, k, prediction, reference))
+                if whole_volumes:   # thousands of slices: tables only
+                    continue
                 export_slice_comparison(out, cid, case_id, k, original, image, "none", None,
                                         reference, prediction, processed_title=title,
                                         original_title=original_title)
@@ -288,6 +297,14 @@ def run_experiment(config_path, run_id, sweep=False, *, predictor=None):
         cases, summary = aggregate_metrics(slices)
         for name, frame in (("metrics_per_slice", slices), ("metrics_per_case", cases), ("summary", summary)):
             frame.to_csv(out / f"{name}.csv", index=False)
+        if whole_volumes:
+            # Same slice rule as the 2D selection (min_tumor_pixels): comparable with the 2D runs.
+            min_tumor = int(cfg.get("selection", {}).get("min_tumor_pixels", 20))
+            tumor_slices = slices[slices.reference_area >= min_tumor]
+            if not tumor_slices.empty:
+                tumor_cases, tumor_summary = aggregate_metrics(tumor_slices)
+                tumor_cases.to_csv(out / "metrics_per_case_tumor_slices.csv", index=False)
+                tumor_summary.to_csv(out / "summary_tumor_slices.csv", index=False)
         state.update(status="completed", n_cases=int(selected.case_id.nunique()),
                      n_slices=len(selected), n_configurations=1,
                      finished_at=datetime.now(timezone.utc).isoformat())
