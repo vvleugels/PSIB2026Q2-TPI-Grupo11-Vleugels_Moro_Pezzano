@@ -17,12 +17,14 @@ from psib.core.data_io import list_cases
 from psib_gui import forms, results
 from psib_gui.tasks import Task, console_python
 from psib_gui.viewer import FileList, ImageViewer
-from psib_gui.widgets import (CollapsibleSection, LogView, ScrollableFrame, fill_table, sortable_table,
-                              wrap_label)
+from psib_gui.widgets import (CARD, CollapsibleSection, InfoButton, LogView, ScrollableFrame, fill_table, heading,
+                              sortable_table, wrap_label)
 
 ROOT = forms.ROOT
 STEPS = ("Casos", "Método", "Ejecutar", "Resultados 2D", "Análisis 3D", "Extras")
 RUN_CONFIG = forms.PROFILE_DIR / "final-run.yaml"
+SAMPLE_DATA = ROOT / "data" / "Selected_database"   # «Casos a evaluar»: a sample of this folder
+FULL_DATA = ROOT / "data" / "Task03_Liver"           # «Usar base de datos entera»: all of it
 
 
 def script(name: str) -> str:
@@ -122,8 +124,7 @@ class FinalMode(ttk.Frame):
         return False
 
     def title(self, parent, text: str, hint: str) -> None:
-        ttk.Label(parent, text=text, style="Title.TLabel").pack(anchor="w", pady=(2, 2))
-        wrap_label(parent, hint)
+        heading(parent, text, info=hint, pady=(2, 6))
 
     def card(self, parent, title: str) -> tuple[ttk.Frame, tk.StringVar]:
         frame = ttk.Frame(parent, style="Card.TFrame", padding=10)
@@ -139,9 +140,13 @@ class FinalMode(ttk.Frame):
     # Step 1 · Casos
     # ----------------------------------------------------------------------------------
     def build_cases(self, parent) -> None:
-        self.title(parent, "Paso 1 · Casos", "Cuántos casos y cortes evaluar. Sin casos marcados se toma una muestra "
-                   "al azar reproducible con la semilla. La selección se arma al ejecutar; generarla ahora sirve "
-                   "para revisarla antes.")
+        self.title(parent, "Paso 1 · Casos", "Cuántos casos y cortes evaluar, de data/Selected_database. Sin casos "
+                   "marcados se toma una muestra al azar reproducible con la semilla. La selección se arma al "
+                   "ejecutar; generarla ahora sirve para revisarla antes. «Usar base de datos entera» evalúa en "
+                   "cambio toda data/Task03_Liver.")
+        self.whole = False
+        self.loading = False
+        self.data_dir: Path | None = None
         grid = ttk.Frame(parent, style="Panel.TFrame")
         grid.pack(fill="x", pady=4)
         grid.columnconfigure(0, weight=1)
@@ -153,11 +158,12 @@ class FinalMode(ttk.Frame):
             widget = (ttk.Spinbox(grid, from_=spin[0], to=spin[1], textvariable=var, width=8) if spin
                       else ttk.Entry(grid, textvariable=var, width=10))
             widget.grid(row=row, column=1, sticky="e")
+            var.trace_add("write", lambda *_a: self.on_sample_edit())
             if row == 0:
                 self.case_spin = widget
-        section = CollapsibleSection(parent, "Elegir casos específicos")
-        wrap_label(section.body, "Marcá casos con Ctrl/Shift. Si hay casos marcados, se usan en lugar de la muestra "
-                   "al azar (también para el 3D).")
+        section = CollapsibleSection(parent, "Elegir casos específicos",
+                                     info="Marcá casos con Ctrl/Shift. Si hay casos marcados, se usan en lugar de la "
+                                          "muestra al azar (también para el 3D).")
         holder = ttk.Frame(section.body, style="Panel.TFrame")
         holder.pack(fill="x")
         self.case_list = tk.Listbox(holder, height=7, selectmode="extended", exportselection=False,
@@ -172,19 +178,96 @@ class FinalMode(ttk.Frame):
                    command=lambda: (self.case_list.selection_clear(0, "end"), self.on_marked())).pack(fill="x", pady=4)
         ttk.Button(parent, text="Generar selección ahora (opcional)", style="Secondary.TButton",
                    command=self.generate_selection).pack(fill="x", pady=(8, 2))
+        whole_row = ttk.Frame(parent, style="Panel.TFrame")
+        whole_row.pack(fill="x", pady=2)
+        ttk.Button(whole_row, text="Usar base de datos entera", style="Secondary.TButton",
+                   command=self.use_whole_database).pack(side="left", fill="x", expand=True)
+        InfoButton(whole_row, "Pasa a data/Task03_Liver (la base completa, 131 casos) y evalúa todos sus cortes con "
+                   "hígado de referencia, sin selección, como en la competencia original. El Dice por caso suma "
+                   "todos esos cortes; summary_tumor_slices.csv repite la cuenta solo con los cortes con tumor. "
+                   "No se guardan figuras por corte. Tarda unos 15–20 minutos. Para volver a una muestra de "
+                   "data/Selected_database, cambiá «Casos a evaluar» o marcá casos.").pack(side="left", padx=(6, 0))
         self.selection_text = tk.StringVar(value="")
         wrap_label(parent, textvariable=self.selection_text)
+
+    # Data folder: a sample of Selected_database, or the whole Task03 database -------------
+    @staticmethod
+    def data_label(path: Path, count: int) -> str:
+        path = Path(path).resolve()
+        shown = str(path.relative_to(ROOT)) if path.is_relative_to(ROOT) else str(path)
+        return f"{shown} ({count} casos)"
+
+    @staticmethod
+    def short(item) -> str:
+        item = Path(item).resolve()
+        return str(item.relative_to(ROOT)) if item.is_relative_to(ROOT) else str(item)
+
+    @staticmethod
+    def cases_in(folder: Path) -> list[int]:
+        try:
+            return list_cases(folder) if Path(folder).is_dir() else []
+        except Exception:  # noqa: BLE001 - an unreadable folder counts as empty
+            return []
+
+    def sample_dir(self) -> Path:
+        """Selected_database when it has cases, else the configuration's own folder."""
+        return SAMPLE_DATA if self.cases_in(SAMPLE_DATA) else Path(self.cfg["data_dir"])
+
+    def set_data(self, folder: Path, whole: bool) -> None:
+        self.data_dir, self.whole = Path(folder).resolve(), whole
+        self.available = self.cases_in(self.data_dir)
+        if hasattr(self, "config_label") and self.cfg:
+            self.config_label.set(f"Archivo: {self.short(self.config_path)} · datos: "
+                                  f"{self.data_label(self.data_dir, len(self.available))}")
+        if hasattr(self, "run_button"):
+            self.refresh_plan()
+
+    def use_sample(self) -> None:
+        self.set_data(self.sample_dir(), whole=False)
+        self.selection_text.set("")
+
+    def use_whole_database(self) -> None:
+        if not self.cases_in(FULL_DATA):
+            messagebox.showerror("Falta la base completa", f"No hay pares CT/máscara en:\n{FULL_DATA}")
+            return
+        self.loading = True
+        try:
+            self.case_list.selection_clear(0, "end")
+            self.case_spin.configure(state="normal")
+        finally:
+            self.loading = False
+        self.set_data(FULL_DATA, whole=True)
+        self.selection_text.set(f"Base de datos entera: {self.data_label(FULL_DATA, len(self.available))}, todos "
+                                "los cortes con hígado. Para volver a una muestra, cambiá «Casos a evaluar».")
+        self.show_step("Ejecutar")
+
+    def on_sample_edit(self) -> None:
+        if not self.loading and self.whole:
+            self.use_sample()
+
+    def run_config(self, run: Path | None) -> Path:
+        """The configuration a 2D run actually used (its data folder included)."""
+        effective = run / "effective_config.yaml" if run is not None else None
+        return effective if effective is not None and effective.is_file() else self.config_path
 
     def marked_cases(self) -> list[int]:
         return [int(self.case_list.get(i)) for i in self.case_list.curselection()]
 
     def on_marked(self) -> None:
         marked = self.marked_cases()
+        if marked and self.whole:
+            self.use_sample()
         self.case_spin.configure(state="disabled" if marked else "normal")
         if marked:
             self.n_cases.set(str(len(marked)))
 
+    def selection_file(self) -> Path:
+        name = "selected_all_liver_slices.csv" if self.whole else "selected_cases_slices.csv"
+        return Path(self.cfg["_output_dir"]) / name
+
     def selection_values(self) -> tuple[int, int, int, list[int]]:
+        if self.whole:
+            return len(self.available), 0, 0, []
         marked = self.marked_cases()
         n_cases, slices, seed = forms.validate_selection(len(marked) if marked else self.n_cases.get(),
                                                          self.n_slices.get(), self.seed.get(),
@@ -193,8 +276,10 @@ class FinalMode(ttk.Frame):
 
     def write_run_config(self) -> Path:
         n_cases, slices, seed, marked = self.selection_values()
-        return forms.write_run_config(self.config_path, RUN_CONFIG,
-                                      forms.selection_overrides(n_cases, slices, seed, marked))
+        overrides = forms.selection_overrides(n_cases, slices, seed, marked, self.whole)
+        if self.data_dir is not None:
+            overrides["data_dir"] = str(self.data_dir)
+        return forms.write_run_config(self.config_path, RUN_CONFIG, overrides)
 
     def generate_selection(self) -> None:
         try:
@@ -204,7 +289,7 @@ class FinalMode(ttk.Frame):
             return
 
         def finished(code: int) -> None:
-            path = Path(self.cfg["_output_dir"]) / "selected_cases_slices.csv"
+            path = self.selection_file()
             if code == 0 and path.is_file():
                 rows = results.read_rows(path)
                 cases = len({row["case_id"] for row in rows})
@@ -253,14 +338,23 @@ class FinalMode(ttk.Frame):
             return
         self.config_path, self.cfg, self.available = Path(path), cfg, available
         selection = cfg.get("selection", {})
-        self.n_cases.set(str(min(int(selection.get("n_cases", 10)), max(len(available), 1))))
-        self.n_slices.set(str(selection.get("slices_per_case", 5)))
-        self.seed.set(str(selection.get("seed", 2026)))
-        self.case_spin.configure(to=max(len(available), 1))
-        self.case_list.delete(0, "end")
-        for case in available:
-            self.case_list.insert("end", f"{case:03d}")
+        sample = self.cases_in(self.sample_dir())
+        self.loading = True
+        try:
+            self.n_cases.set(str(min(int(selection.get("n_cases", 10)), max(len(sample), 1))))
+            self.n_slices.set(str(selection.get("slices_per_case", 5)))
+            self.seed.set(str(selection.get("seed", 2026)))
+            self.case_spin.configure(to=max(len(sample), 1))
+            self.case_list.delete(0, "end")
+            for case in sample:
+                self.case_list.insert("end", f"{case:03d}")
+        finally:
+            self.loading = False
         self.on_marked()
+        if str(selection.get("scope", "sample")).lower() == "all":
+            self.set_data(Path(cfg["data_dir"]), whole=True)
+        else:
+            self.use_sample()
         lines, warnings = forms.method_summary(cfg)
         self.method_text.set("\n".join(lines))
         for child in self.method_warnings.winfo_children():
@@ -270,10 +364,8 @@ class FinalMode(ttk.Frame):
         if not warnings:
             wrap_label(self.method_warnings, "Configuración válida para el flujo final.", style="Good.TLabel")
         self.experimental = bool(cfg.get("detection", {}).get("enabled"))
-        def short(item) -> str:
-            item = Path(item).resolve()
-            return str(item.relative_to(ROOT)) if item.is_relative_to(ROOT) else str(item)
-        self.config_label.set(f"Archivo: {short(path)} · datos: {short(cfg['data_dir'])} ({len(available)} casos)")
+        folder = self.data_dir or Path(cfg["data_dir"])
+        self.config_label.set(f"Archivo: {self.short(path)} · datos: {self.data_label(folder, len(self.available))}")
         self.done["Método"] = not self.experimental
         if hasattr(self, "run_button"):
             self.refresh_plan()
@@ -298,7 +390,9 @@ class FinalMode(ttk.Frame):
     def refresh_plan(self) -> None:
         try:
             n_cases, slices, seed, marked = self.selection_values()
-            lines = forms.run_plan_lines(self.cfg, n_cases, slices, seed, marked, self.config_path.name)
+            lines = forms.run_plan_lines(self.cfg, n_cases, slices, seed, marked, self.config_path.name,
+                                         whole=self.whole, available=len(self.available))
+            lines.insert(1, f"• Datos: {self.data_label(self.data_dir, len(self.available))}")
         except ValueError as exc:
             lines = [f"Revisá el paso 1: {exc}"]
         if getattr(self, "experimental", False):
@@ -340,7 +434,10 @@ class FinalMode(ttk.Frame):
         self.run_combo.pack(side="left", fill="x", expand=True, padx=(6, 0))
         self.run_combo.bind("<<ComboboxSelected>>", lambda _e: self.show_run())
         _, self.summary_text = self.card(parent, "Resumen")
-        self.case_section = CollapsibleSection(parent, "Tabla por caso (Dice, precisión, tamaños)", expanded=True)
+        self.case_section = CollapsibleSection(parent, "Tabla por caso (Dice, precisión, tamaños)", expanded=True,
+                                               info="Medianas: lesiones de 10–20 mm; grandes: ≥ 20 mm (diámetro "
+                                                    "axial máximo). «a/b» = cubiertas ≥ 50 % / total. La última "
+                                                    "fila es la media.")
         self.case_table = sortable_table(self.case_section.body, (("case", "Caso", 45), ("dice", "Dice", 52),
                                                                   ("prec", "Precisión", 62), ("medium", "Medianas", 70),
                                                                   ("large", "Grandes", 70)), height=8)
@@ -353,8 +450,6 @@ class FinalMode(ttk.Frame):
                    command=self.export_table).pack(side="left", fill="x", expand=True, padx=3)
         ttk.Button(buttons, text="Abrir carpeta", style="Compact.TButton",
                    command=lambda: self.open_folder(self.current_run())).pack(side="left", fill="x", expand=True)
-        wrap_label(parent, "Medianas: lesiones de 10–20 mm; grandes: ≥ 20 mm (diámetro axial máximo). "
-                   "«a/b» = cubiertas ≥ 50 % / total.")
         ttk.Label(parent, text="Figuras y tablas", style="Sub.TLabel").pack(anchor="w", pady=(6, 2))
         self.note = tk.StringVar(value="Elegí una figura para verla a la derecha.")
         self.files_2d = FileList(parent, self.viewer, self.note)
@@ -435,7 +530,7 @@ class FinalMode(ttk.Frame):
         run = self.current_run()
         if run is None:
             return
-        command = [console_python(), script("analyze_lesion_sizes_2d.py"), "--config", str(self.config_path),
+        command = [console_python(), script("analyze_lesion_sizes_2d.py"), "--config", str(self.run_config(run)),
                    "--run-id", run.name, "--configuration-id", "cfg_000"]
         self.app.start_task(Task("sizes", f"Midiendo lesiones de {run.name}…", command, owner="final",
                                  on_done=lambda code: self.show_run() if code == 0 else None))
@@ -545,7 +640,7 @@ class FinalMode(ttk.Frame):
                                       "Para menos casos, marcalos en el paso 1."):
             return
         name = "morphology3d_prediction_" + datetime.now().strftime("%Y%m%d-%H%M%S")
-        command = [console_python(), script("evaluate_morphology_3d.py"), "--config", str(self.config_path),
+        command = [console_python(), script("evaluate_morphology_3d.py"), "--config", str(self.run_config(run)),
                    "--run-id", run.name, "--configuration-id", "cfg_000", "--output-name", name,
                    "--workers", str(workers), "--cases", *map(str, cases)]
         self.app.start_task(Task("prediction3d", f"Segmentando {len(cases)} volúmenes…", command, owner="final",
@@ -596,13 +691,14 @@ class FinalMode(ttk.Frame):
             messagebox.showinfo("Vista 3D", "Para ver la predicción hace falta una corrida 2D (paso 3). "
                                 "Destildá «con predicción» para ver solo la referencia.")
             return
+        data_dir = Path(load_config(self.run_config(run))["data_dir"]) if run is not None else             (self.data_dir or Path(self.cfg["data_dir"]))
         state: dict = {}
         self.view3d_button.state(["disabled"])
         self.app.set_status(f"Preparando la vista 3D del caso {case:03d}…", "running")
 
         def work() -> None:
             try:
-                state["result"] = case_meshes(case, Path(self.cfg["data_dir"]), run,
+                state["result"] = case_meshes(case, data_dir, run,
                                               progress=lambda text: state.__setitem__("progress", text))
             except Exception as exc:  # noqa: BLE001 - reported in the GUI
                 state["error"] = exc
@@ -653,9 +749,7 @@ class FinalMode(ttk.Frame):
                  "distinta cantidad de proyecciones y su efecto sobre la segmentación.")):
             frame = ttk.Frame(parent, style="Card.TFrame", padding=8)
             frame.pack(fill="x", pady=3)
-            ttk.Label(frame, text=title, style="CardTitle.TLabel").pack(anchor="w")
-            label = ttk.Label(frame, text=text, style="CardBody.TLabel", wraplength=300, justify="left")
-            label.pack(fill="x", pady=(2, 4))
+            heading(frame, title, info=text, style="CardTitle.TLabel", background=CARD, pady=(0, 4))
             ttk.Button(frame, text=f"Ejecutar {title.lower()}", style="Compact.TButton",
                        command=lambda k=key: self.run_extra(k)).pack(fill="x")
         ttk.Label(parent, text="Archivos", style="Sub.TLabel").pack(anchor="w", pady=(8, 2))

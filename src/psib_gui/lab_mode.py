@@ -28,7 +28,7 @@ from psib.explore.stages import STAGE_TITLES, StageEngine
 from psib_gui import forms, render, results
 from psib_gui.tasks import Task, console_python
 from psib_gui.viewer import ImageViewer
-from psib_gui.widgets import (BG, DARK, CollapsibleSection, FieldForm, LogView, ScrollableFrame, add_tooltip,
+from psib_gui.widgets import (BG, DARK, CollapsibleSection, FieldForm, LogView, ScrollableFrame, add_tooltip, heading,
                               wrap_label)
 
 THUMB = 112
@@ -115,9 +115,8 @@ class LabMode(ttk.Frame):
 
         ttk.Separator(parent).pack(fill="x", pady=4)
         self.stage_title = tk.StringVar(value="Etapa")
-        ttk.Label(parent, textvariable=self.stage_title, style="Title.TLabel").pack(anchor="w")
         self.stage_help = tk.StringVar()
-        wrap_label(parent, textvariable=self.stage_help)
+        heading(parent, textvariable=self.stage_title, info=self.stage_help, pady=(0, 4))
         self.form_host = ttk.Frame(parent, style="Panel.TFrame")
         self.form_host.pack(fill="x")
         self.stage_info = tk.StringVar()
@@ -127,7 +126,10 @@ class LabMode(ttk.Frame):
         self.error_text = tk.StringVar()
         self.error_label = ttk.Label(parent, textvariable=self.error_text, style="Warning.TLabel", wraplength=300)
 
-        source = CollapsibleSection(parent, "Configuración de partida y presets", expanded=True)
+        source = CollapsibleSection(parent, "Configuración de partida y presets", expanded=True,
+                                    info="Partí de un preset o de un YAML. «Guardar como configuración…» guarda un "
+                                         "YAML nuevo con lo probado; el flujo final no cambia hasta que elijas ese "
+                                         "archivo en su paso «Método».")
         self.source_text = tk.StringVar()
         wrap_label(source.body, textvariable=self.source_text)
         prow = ttk.Frame(source.body, style="Panel.TFrame")
@@ -144,12 +146,10 @@ class LabMode(ttk.Frame):
                    command=lambda: self.load_file(forms.LAB_CONFIG)).pack(side="left", fill="x", expand=True, padx=(4, 0))
         ttk.Button(source.body, text="Guardar como configuración…", style="Primary.TButton",
                    command=self.save_config).pack(fill="x", pady=(6, 2))
-        wrap_label(source.body, "Guarda un YAML nuevo con lo probado. El flujo final no cambia hasta que elijas ese "
-                   "archivo en su paso «Método».")
 
-        compare = CollapsibleSection(parent, "Comparar A/B")
-        wrap_label(compare.body, "Fijá la variante actual como A, cambiá parámetros (B) y mirá las dos tiras: la "
-                   "etapa elegida se muestra lado a lado (A a la izquierda).")
+        compare = CollapsibleSection(parent, "Comparar A/B",
+                                     info="Fijá la variante actual como A, cambiá parámetros (B) y mirá las dos "
+                                          "tiras: la etapa elegida se muestra lado a lado (A a la izquierda).")
         crow = ttk.Frame(compare.body, style="Panel.TFrame")
         crow.pack(fill="x", pady=2)
         ttk.Button(crow, text="Fijar la actual como A", style="Compact.TButton", command=self.pin).pack(
@@ -172,9 +172,10 @@ class LabMode(ttk.Frame):
         self.opacity = tk.DoubleVar(value=0.45)
         ttk.Scale(view.body, from_=0.1, to=1.0, variable=self.opacity, command=lambda _v: self.redraw()).pack(fill="x")
 
-        tools = CollapsibleSection(parent, "Herramientas (scripts del laboratorio)")
-        wrap_label(tools.body, "Cada herramienta corre un script de scripts/explore con los parámetros actuales "
-                   "(se guardan en .psib_gui/lab-run.yaml). La salida aparece en el registro.")
+        tools = CollapsibleSection(parent, "Herramientas (scripts del laboratorio)",
+                                   info="Cada herramienta corre un script de scripts/explore con los parámetros "
+                                        "actuales (se guardan en .psib_gui/lab-run.yaml). La salida aparece en el "
+                                        "registro. Pasá el mouse sobre cada botón para ver qué hace.")
         for spec in forms.TOOLS:
             button = ttk.Button(tools.body, text=spec.title, style="Secondary.TButton",
                                 command=lambda s=spec: ToolDialog(self, s))

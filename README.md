@@ -94,7 +94,9 @@ Para evaluar todos los disponibles, quitar esa lista y establecer su cantidad.
 No se reduce automáticamente un pedido de 131 casos si faltan datos.
 
 **Sin selección (volúmenes completos).** `python scripts/final/run_tpi.py --all`
-(o `selection.scope: all` en la configuración) aplica el método a todos los casos de
+(o `selection.scope: all` en la configuración, o en la interfaz el botón «Usar base de datos
+entera» del paso 1 del flujo final, que además pasa a `data/Task03_Liver`; si después se
+cambia «Casos a evaluar» o se marcan casos, vuelve a una muestra de `data/Selected_database`) aplica el método a todos los casos de
 `data_dir` y a todos sus cortes con hígado de referencia, ignorando `n_cases`,
 `case_ids` y `slices_per_case`. Los cortes sin hígado se omiten porque el método
 solo segmenta dentro de la máscara hepática. El Dice por caso suma los píxeles de

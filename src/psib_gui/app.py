@@ -9,7 +9,7 @@ from tkinter import messagebox, ttk
 
 from psib_gui import forms
 from psib_gui.tasks import Task, TaskRunner
-from psib_gui.widgets import BG, configure_styles, wrap_label
+from psib_gui.widgets import BG, CARD, InfoButton, configure_styles, wrap_label
 
 ROOT = forms.ROOT
 
@@ -85,13 +85,16 @@ class App:
     def build_home(self, parent) -> ttk.Frame:
         frame = ttk.Frame(parent, style="Panel.TFrame", padding=40)
         frame.columnconfigure((0, 1), weight=1, uniform="cards")
-        ttk.Label(frame, text="¿Qué querés hacer?", style="BigTitle.TLabel").grid(row=0, column=0, columnspan=2,
-                                                                               sticky="w", pady=(0, 4))
-        intro = ttk.Label(frame, style="Body.TLabel", wraplength=900, justify="left", text=(
+        title_row = ttk.Frame(frame, style="Panel.TFrame")
+        title_row.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 24))
+        ttk.Label(title_row, text="¿Qué querés hacer?", style="BigTitle.TLabel").pack(side="left")
+        InfoButton(title_row, (
             "El trabajo tiene dos partes separadas. El flujo final es el método elegido (ventana HU, suavizado "
             "gaussiano, Otsu y morfología) con su evaluación 2D y 3D. El laboratorio es para mirar un corte paso a "
-            "paso y probar filtros, umbrales y detectores sin tocar el flujo final."))
-        intro.grid(row=1, column=0, columnspan=2, sticky="w", pady=(0, 24))
+            "paso y probar filtros, umbrales y detectores sin tocar el flujo final.\n\n"
+            "Para llevar algo del laboratorio al flujo final: Laboratorio → «Guardar como configuración…», y después "
+            "Flujo final → Método → «Usar otra configuración…». Los scripts equivalentes están en scripts/final y "
+            "scripts/explore.")).pack(side="left", padx=(10, 0), pady=(6, 0))
         cards = (
             ("final", "Flujo final del TPI", "Elegir casos → revisar el método → ejecutar → resultados 2D, análisis 3D "
              "y extras (texturas, compresión, reconstrucción). Reproduce las cifras del informe.",
@@ -102,16 +105,11 @@ class App:
         for column, (key, title, text, button) in enumerate(cards):
             card = ttk.Frame(frame, style="Card.TFrame", padding=22)
             card.grid(row=2, column=column, sticky="nsew", padx=(0 if column == 0 else 12, 12 if column == 0 else 0))
-            ttk.Label(card, text=title, style="CardTitle.TLabel", font=("Segoe UI", 15, "bold")).pack(anchor="w")
-            label = ttk.Label(card, text=text, style="CardBody.TLabel", wraplength=420, justify="left")
-            label.pack(fill="x", pady=(8, 16))
-            label.bind("<Configure>", lambda e, w=label: w.configure(wraplength=max(e.width - 4, 120)), add="+")
+            head = ttk.Frame(card, style="CardRow.TFrame")
+            head.pack(fill="x", pady=(0, 16))
+            ttk.Label(head, text=title, style="CardTitle.TLabel", font=("Segoe UI", 15, "bold")).pack(side="left")
+            InfoButton(head, text, background=CARD).pack(side="left", padx=(8, 0))
             ttk.Button(card, text=button, style="Primary.TButton", command=lambda k=key: self.show_mode(k)).pack(anchor="w")
-        tip = ttk.Label(frame, style="Body.TLabel", wraplength=900, justify="left", text=(
-            "Para llevar algo del laboratorio al flujo final: Laboratorio → «Guardar como configuración…», y después "
-            "Flujo final → Método → «Usar otra configuración…». Los scripts equivalentes están en scripts/final y "
-            "scripts/explore."))
-        tip.grid(row=3, column=0, columnspan=2, sticky="w", pady=(24, 0))
         return frame
 
     def mode(self, key: str) -> ttk.Frame:

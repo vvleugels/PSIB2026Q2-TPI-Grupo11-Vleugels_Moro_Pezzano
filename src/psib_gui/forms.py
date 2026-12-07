@@ -379,11 +379,15 @@ def method_summary(cfg: Mapping) -> tuple[list[str], list[str]]:
 
 
 def run_plan_lines(cfg: Mapping, n_cases: int, slices: int, seed: int, case_ids: list[int],
-                   config_name: str) -> list[str]:
-    cases = (f"{len(case_ids)} casos marcados ({', '.join(f'{c:03d}' for c in case_ids[:8])}"
-             f"{'…' if len(case_ids) > 8 else ''})" if case_ids
-             else f"{n_cases} casos al azar (semilla {seed})")
-    lines = [f"• {cases} · {slices} cortes por caso"]
+                   config_name: str, whole: bool = False, available: int | None = None) -> list[str]:
+    if whole:
+        lines = [f"• Toda la base: {available if available is not None else 'todos los'} casos, "
+                 "todos los cortes con hígado (sin selección; sin figuras por corte)"]
+    else:
+        cases = (f"{len(case_ids)} casos marcados ({', '.join(f'{c:03d}' for c in case_ids[:8])}"
+                 f"{'…' if len(case_ids) > 8 else ''})" if case_ids
+                 else f"{n_cases} casos al azar (semilla {seed})")
+        lines = [f"• {cases} · {slices} cortes por caso"]
     method, _ = method_summary(cfg)
     lines += [f"• {line}" for line in method]
     lines.append(f"• Configuración: {config_name}")
@@ -422,9 +426,12 @@ def write_run_config(source: Path, out_path: Path, overrides: Mapping | None = N
     return out_path
 
 
-def selection_overrides(n_cases: int, slices: int, seed: int, case_ids: list[int]) -> dict:
-    selection = {"n_cases": len(case_ids) if case_ids else n_cases, "slices_per_case": slices, "seed": seed,
-                 "case_ids": list(case_ids) if case_ids else None}
+def selection_overrides(n_cases: int, slices: int, seed: int, case_ids: list[int], whole: bool = False) -> dict:
+    """``whole=True``: no selection, every case and every liver slice (``selection.scope: all``)."""
+    if whole:
+        return {"selection": {"scope": "all"}}
+    selection = {"scope": "sample", "n_cases": len(case_ids) if case_ids else n_cases, "slices_per_case": slices,
+                 "seed": seed, "case_ids": list(case_ids) if case_ids else None}
     return {"selection": selection}
 
 

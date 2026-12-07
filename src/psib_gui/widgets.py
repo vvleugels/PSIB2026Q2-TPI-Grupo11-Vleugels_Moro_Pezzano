@@ -42,6 +42,7 @@ def configure_styles(root: tk.Tk) -> None:
     style.configure("Good.TLabel", background="#E8F4ED", foreground="#28734B", font=font, padding=(8, 6))
     style.configure("TCheckbutton", background=BG, foreground=INK)
     style.configure("Card.TCheckbutton", background=CARD)
+    style.configure("CardRow.TFrame", background=CARD)
     style.configure("Primary.TButton", background=ACCENT, foreground="#17262B", font=("Segoe UI", 10, "bold"),
                     padding=(12, 8), borderwidth=0)
     style.map("Primary.TButton", background=[("disabled", "#E8D9B8"), ("pressed", "#DD9013"), ("active", "#DD9013")])
@@ -86,6 +87,89 @@ def add_tooltip(widget: tk.Widget, text: str) -> None:
     widget.bind("<Leave>", hide, add="+")
 
 
+class InfoButton(tk.Canvas):
+    """Small round «i» icon; a click opens (or closes) a popup with the explanation.
+
+    ``text`` is a string or a ``tk.StringVar`` (read when the popup opens). The popup also
+    closes with a click on it, with Escape, or when another info popup opens.
+    """
+    SIZE = 16
+    _open: "InfoButton | None" = None
+
+    def __init__(self, parent, text, background: str = BG) -> None:
+        super().__init__(parent, width=self.SIZE, height=self.SIZE, background=background,
+                         highlightthickness=0, bd=0, cursor="hand2", takefocus=0)
+        self.text = text
+        self.popup: tk.Toplevel | None = None
+        self.circle = self.create_oval(1, 1, self.SIZE - 2, self.SIZE - 2, fill="#8FA3BF", outline="")
+        self.create_text(self.SIZE / 2 - 0.5, self.SIZE / 2, text="i", fill="#FFFFFF",
+                         font=("Segoe UI", 8, "bold"))
+        self.bind("<Button-1>", lambda _e: self.toggle())
+        self.bind("<Enter>", lambda _e: self.itemconfigure(self.circle, fill="#3475D7"))
+        self.bind("<Leave>", lambda _e: self.itemconfigure(self.circle, fill="#3475D7" if self.popup else "#8FA3BF"))
+        self.bind("<Destroy>", lambda _e: self.close(), add="+")
+
+    def message(self) -> str:
+        return self.text.get() if isinstance(self.text, tk.Variable) else str(self.text)
+
+    def toggle(self) -> None:
+        self.close() if self.popup is not None else self.open()
+
+    def open(self) -> None:
+        text = self.message().strip()
+        if not text:
+            return
+        if InfoButton._open is not None and InfoButton._open is not self:
+            InfoButton._open.close()
+        popup = tk.Toplevel(self)
+        popup.wm_overrideredirect(True)
+        popup.attributes("-topmost", True)
+        frame = tk.Frame(popup, background="#FFFFFF", highlightthickness=1, highlightbackground="#B9C7DA")
+        frame.pack()
+        label = tk.Label(frame, text=text, background="#FFFFFF", foreground=INK, font=("Segoe UI", 9),
+                         padx=10, pady=8, wraplength=300, justify="left")
+        label.pack()
+        popup.update_idletasks()
+        x = self.winfo_rootx() + self.SIZE + 4
+        y = self.winfo_rooty() - 4
+        screen_w, screen_h = self.winfo_screenwidth(), self.winfo_screenheight()
+        x = min(x, screen_w - popup.winfo_reqwidth() - 8)
+        y = min(y, screen_h - popup.winfo_reqheight() - 40)
+        popup.wm_geometry(f"+{max(x, 0)}+{max(y, 0)}")
+        for widget in (popup, frame, label):
+            widget.bind("<Button-1>", lambda _e: self.close())
+        popup.bind("<Escape>", lambda _e: self.close())
+        self.winfo_toplevel().bind("<Escape>", lambda _e: self.close(), add="+")
+        self.popup = popup
+        InfoButton._open = self
+        self.itemconfigure(self.circle, fill="#3475D7")
+
+    def close(self) -> None:
+        if self.popup is not None:
+            try:
+                self.popup.destroy()
+            except tk.TclError:
+                pass
+            self.popup = None
+        if InfoButton._open is self:
+            InfoButton._open = None
+        try:
+            self.itemconfigure(self.circle, fill="#8FA3BF")
+        except tk.TclError:
+            pass
+
+
+def heading(parent, text: str = "", info=None, style: str = "Title.TLabel", background: str = BG,
+            textvariable=None, pady=(2, 2)) -> ttk.Frame:
+    """A title row: the label and, if ``info`` is given, its info icon right after it."""
+    row = ttk.Frame(parent, style="CardRow.TFrame" if background == CARD else "Panel.TFrame")
+    row.pack(fill="x", pady=pady)
+    ttk.Label(row, text=text, textvariable=textvariable, style=style).pack(side="left")
+    if info:
+        InfoButton(row, info, background=background).pack(side="left", padx=(6, 0))
+    return row
+
+
 def wrap_label(parent, text: str = "", style: str = "Body.TLabel", textvariable=None, **pack) -> ttk.Label:
     """Label that re-wraps to its real width (never overflows a narrow sidebar)."""
     label = ttk.Label(parent, text=text, style=style, textvariable=textvariable, justify="left", wraplength=260)
@@ -121,12 +205,16 @@ class ScrollableFrame(ttk.Frame):
 
 
 class CollapsibleSection:
-    def __init__(self, parent, title: str, expanded: bool = False) -> None:
+    def __init__(self, parent, title: str, expanded: bool = False, info=None) -> None:
         self.title = title
         self.frame = ttk.Frame(parent, style="Panel.TFrame")
         self.frame.pack(fill="x", pady=2)
-        self.header = ttk.Button(self.frame, style="Fold.TButton", command=self.toggle)
-        self.header.pack(fill="x")
+        top = ttk.Frame(self.frame, style="Panel.TFrame")
+        top.pack(fill="x")
+        self.header = ttk.Button(top, style="Fold.TButton", command=self.toggle)
+        self.header.pack(side="left", fill="x", expand=True)
+        if info:
+            InfoButton(top, info, background="#E9EFF7").place(relx=1.0, rely=0.5, x=-8, anchor="e")
         self.body = ttk.Frame(self.frame, style="Panel.TFrame", padding=(8, 4, 0, 6))
         self.expanded = False
         self.expand() if expanded else self._label()
@@ -239,19 +327,23 @@ class FieldForm:
             row.columnconfigure(0, weight=1)
             if item.kind == "bool":
                 var = tk.BooleanVar(value=bool(values.get(item.key, item.default)))
-                ttk.Checkbutton(row, text=item.label, variable=var).grid(row=0, column=0, columnspan=2, sticky="w")
+                box = ttk.Frame(row, style="Panel.TFrame")
+                box.grid(row=0, column=0, columnspan=2, sticky="w")
+                ttk.Checkbutton(box, text=item.label, variable=var).pack(side="left")
+                if item.hint:
+                    InfoButton(box, item.hint).pack(side="left", padx=(4, 0))
             else:
                 var = tk.StringVar(value=str(values.get(item.key, item.default)))
-                ttk.Label(row, text=item.label, style="Body.TLabel").grid(row=0, column=0, sticky="w")
+                label = ttk.Frame(row, style="Panel.TFrame")
+                label.grid(row=0, column=0, sticky="w")
+                ttk.Label(label, text=item.label, style="Body.TLabel").pack(side="left")
+                if item.hint:
+                    InfoButton(label, item.hint).pack(side="left", padx=(4, 0))
                 if item.kind == "choice":
                     widget = ttk.Combobox(row, textvariable=var, values=item.choices, state="readonly", width=20)
                 else:
                     widget = ttk.Entry(row, textvariable=var, width=10)
                 widget.grid(row=0, column=1, sticky="e", padx=(6, 0))
-            if item.hint:
-                hint = ttk.Label(row, text=item.hint, style="Body.TLabel", wraplength=250, justify="left",
-                                 font=("Segoe UI", 8))
-                hint.grid(row=1, column=0, columnspan=2, sticky="w")
             var.trace_add("write", lambda *_a: self._changed())
             self.vars[item.key], self.rows[item.key] = var, row
         self.refresh_visibility()

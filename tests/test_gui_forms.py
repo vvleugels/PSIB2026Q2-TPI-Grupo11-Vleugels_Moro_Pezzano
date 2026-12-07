@@ -97,6 +97,17 @@ class RunConfigTests(unittest.TestCase):
                           cfg["selection"]["seed"]), (7, 4, 99))
         self.assertIsNone(cfg["selection"]["case_ids"])
 
+    def test_whole_database_option_overrides_any_scope(self):
+        with tempfile.TemporaryDirectory() as directory:
+            whole = load_config(forms.write_run_config(forms.FINAL_CONFIG, Path(directory) / "a.yaml",
+                                                       forms.selection_overrides(7, 4, 99, [3], whole=True)))
+            sample = load_config(forms.write_run_config(forms.FINAL_CONFIG, Path(directory) / "b.yaml",
+                                                        forms.selection_overrides(7, 4, 99, [])))
+        self.assertEqual(whole["selection"]["scope"], "all")
+        self.assertEqual(sample["selection"]["scope"], "sample")
+        lines = forms.run_plan_lines(whole, 7, 4, 99, [3], "config.yaml", whole=True, available=131)
+        self.assertIn("131 casos", lines[0])
+
     def test_saved_lab_config_is_usable_by_the_final_flow(self):
         tested = forms.deep_merge(LAB, {"segmentation": {"min_area": 30}})
         with tempfile.TemporaryDirectory(dir=forms.ROOT / "config") as directory:
