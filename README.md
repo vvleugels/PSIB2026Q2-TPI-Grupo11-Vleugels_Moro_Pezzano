@@ -1,5 +1,18 @@
 # PSIB 2026 Q2 — TPI — Grupo 11
 
+### Comparar Otsu, GLCM y wavelets
+
+En la GUI, abrí **Laboratorio → Método de clasificación → Comparar Dice y entrenar modelos**.
+La comparación usa los mismos cortes y pacientes para Otsu, Otsu con regresión logística
+GLCM y Otsu con regresión logística GLCM y wavelets. Cada paciente se evalúa con un modelo
+entrenado sin sus datos. Las tablas y modelos quedan en `results/wavelet_comparison/`.
+La comparación es exploratoria sobre cortes seleccionados. Las wavelets aportan energía de detalle
+local en dos escalas y tres orientaciones. El clasificador conserva o descarta regiones de Otsu.
+
+Elegí un método en el selector y guardá el YAML desde el Laboratorio. En el Flujo Final,
+abrí **Método → Usar otra configuración…**. Los modelos JSON deben permanecer en la carpeta
+de la comparación. Si cambiás el preprocesamiento o la segmentación base, repetí la comparación.
+
 Segmentación y cuantificación de lesiones hepáticas en cortes axiales de TC.
 Integrantes: Vleugels, Moro y Pezzano.
 

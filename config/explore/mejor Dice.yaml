@@ -1,0 +1,38 @@
+# Configuración guardada desde el Laboratorio (2026-12-19 18:52).
+# Para usarla en el flujo final, elegila en el paso «Método».
+extends: ../../config.yaml
+preprocessing:
+  hu_window:
+    enabled: true
+    center: 30.0
+    width: 150.0
+  denoising:
+    method: gaussian
+    gaussian_sigma: 1.0
+  enhancement:
+    method: none
+    contrast: 1.0
+    clahe_clip_limit: 0.01
+    clahe_kernel_size: 8
+segmentation:
+  method: otsu
+  direction: lower
+  opening: true
+  closing: true
+  fill_holes: true
+  footprint: disk
+  radius: 2
+  min_area: 50
+  threshold: 0.45
+  k: 1.0
+edge_analysis:
+  operator: none
+  sharpen_alpha: 0.5
+detection:
+  enabled: true
+  method: local_growth
+  high: 2.0
+  polarity: dark
+  context: true
+  refinement: 2.0
+local_pipeline: configured

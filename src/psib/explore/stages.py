@@ -31,7 +31,7 @@ EDGE_OPERATORS = ("none", "sobel", "prewitt", "laplace")
 STAGE_TITLES = {
     "hu": "Original (HU)", "window": "Ventana", "denoise": "Suavizado", "enhance": "Realce",
     "edges": "Bordes", "threshold": "Umbral", "morphology": "Morfología", "result": "Resultado",
-    "detector": "Detector",
+    "detector": "Detector", "classification": "Clasificación",
 }
 
 
@@ -130,6 +130,15 @@ class StageEngine:
             edges.info["segmented_image"], cfg, params["threshold"]))
         sig = _signature(sig, params["morphology"])
         morphology = self._stage("morphology", sig, lambda: self._morphology(threshold, cfg, params["morphology"]))
+        classification = cfg.get("classification", {})
+        if classification.get("method", "otsu") != "otsu":
+            from psib.final.pipeline import predict_slice
+            sig = _signature(sig, classification)
+            classified = self._stage("classification", sig, lambda: Stage(
+                "classification", STAGE_TITLES["classification"], image=hu,
+                mask=predict_slice(hu, liver, cfg, spacing=self.spacing), params=dict(classification)))
+            result = self._stage("result", sig, lambda: self._result(classified.mask))
+            return stages + [window, smooth, enhanced, edges, threshold, morphology, classified, result]
         result = self._stage("result", sig, lambda: self._result(morphology.mask))
         return stages + [window, smooth, enhanced, edges, threshold, morphology, result]
 

@@ -62,10 +62,10 @@ def case_meshes(case_id: int, data_dir: Path, run_dir: Path | None = None, *, mi
         # Only slices with liver can hold tumour or prediction: keep just those (memory stays small).
         slices: dict[int, tuple[np.ndarray, np.ndarray]] = {}
         liver_xy, liver_z = np.zeros(shape[:2], dtype=bool), np.zeros(shape[2], dtype=bool)
-        for index, hu, labels, _ in iter_case_slices(case_id, data_dir=data_dir):
+        for index, hu, labels, slice_spacing in iter_case_slices(case_id, data_dir=data_dir):
             liver = labels > 0
             if liver.any():
-                slices[index] = (labels == 2, predict_slice(hu, liver, cfg, settings))
+                slices[index] = (labels == 2, predict_slice(hu, liver, cfg, settings, slice_spacing))
                 liver_xy |= liver
                 liver_z[index] = True
             if progress is not None and index % 25 == 0:

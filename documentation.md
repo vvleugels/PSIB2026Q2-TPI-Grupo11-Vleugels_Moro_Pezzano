@@ -1,5 +1,24 @@
 # Guía técnica de la entrega
 
+## Clasificación con características wavelet
+
+El Laboratorio ofrece un selector entre Otsu, Otsu con regresión logística y
+GLCM, y Otsu con regresión logística, GLCM y wavelets. Otsu genera componentes 2D
+que el modelo conserva o descarta. Las wavelets aportan energía local de detalles en
+dos escalas y tres orientaciones. Se calcula sobre la ventana HU, sin etiquetas
+tumorales como entrada. El clasificador usa también intensidad, forma y GLCM.
+
+**Comparar Dice y entrenar modelos** evalúa los tres métodos sobre los mismos
+cortes piloto de los pacientes de desarrollo. Cada paciente se evalúa con modelos
+entrenados sin sus datos. Se guardan `summary.csv`, `per_case.csv`, `glcm.json`
+y `glcm_wavelets.json` en `results/wavelet_comparison/`. Los modelos JSON se ajustan
+con todos los pacientes de desarrollo para su uso posterior. La comparación es
+exploratoria y una evaluación independiente requiere pacientes nuevos.
+
+Elegí un método y usá **Guardar como configuración…**. En el Flujo Final, abrí
+**Método → Usar otra configuración…** y elegí el YAML. Si cambiás el preprocesamiento
+o la segmentación base, repetí la comparación. Conservá los JSON en su ubicación.
+
 ## Alcance y flujo de datos
 
 Consultar el [README](README.md) para instalar, preparar los datos y ejecutar

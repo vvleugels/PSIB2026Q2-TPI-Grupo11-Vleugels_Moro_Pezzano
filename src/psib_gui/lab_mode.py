@@ -33,6 +33,8 @@ from psib_gui.widgets import (BG, DARK, CollapsibleSection, FieldForm, LogView, 
 
 THUMB = 112
 LAB_RUN_CONFIG = forms.PROFILE_DIR / "lab-run.yaml"
+CLASSIFIER_OPTIONS = {"Otsu": "otsu", "Otsu + regresión logística con GLCM": "glcm",
+                      "Otsu + regresión logística con GLCM y wavelets": "glcm_wavelets"}
 
 
 class LabMode(ttk.Frame):
@@ -126,6 +128,22 @@ class LabMode(ttk.Frame):
         self.error_text = tk.StringVar()
         self.error_label = ttk.Label(parent, textvariable=self.error_text, style="Warning.TLabel", wraplength=300)
 
+        classifier = CollapsibleSection(parent, "Método de clasificación", expanded=True,
+            info="Otsu propone regiones. Los clasificadores conservan o descartan componentes usando modelos entrenados por paciente.")
+        self.classification_var = tk.StringVar(value="Otsu")
+        self.model_folder = None
+        self.classification_combo = ttk.Combobox(classifier.body, textvariable=self.classification_var,
+            values=tuple(CLASSIFIER_OPTIONS), state="readonly")
+        self.classification_combo.pack(fill="x", pady=2)
+        self.classification_combo.bind("<<ComboboxSelected>>", lambda _e: self.change_classifier())
+        ttk.Button(classifier.body, text="Comparar Dice y entrenar modelos", style="Primary.TButton",
+                   command=self.compare_wavelets).pack(fill="x", pady=3)
+        ttk.Button(classifier.body, text="Elegir carpeta de comparación…", style="Compact.TButton",
+                   command=self.choose_model_folder).pack(fill="x", pady=2)
+        self.model_info = tk.StringVar(value="Elegí una comparación para usar un clasificador.")
+        wrap_label(classifier.body, textvariable=self.model_info)
+        self.sync_classifier()
+
         source = CollapsibleSection(parent, "Configuración de partida y presets", expanded=True,
                                     info="Partí de un preset o de un YAML. «Guardar como configuración…» guarda un "
                                          "YAML nuevo con lo probado; el flujo final no cambia hasta que elijas ese "
@@ -208,11 +226,65 @@ class LabMode(ttk.Frame):
 
     def set_config(self, cfg: dict, source: str | None = None) -> None:
         self.cfg = cfg
+        self.sync_classifier()
         if source:
             self.source = source
         self.update_source_text()
         self.show_stage_panel(self.selected)
         self.request_compute()
+
+    def sync_classifier(self) -> None:
+        if not hasattr(self, "classification_var"):
+            return
+        selected = self.cfg.get("classification", {})
+        method = selected.get("method", "otsu")
+        self.classification_var.set(next((label for label, value in CLASSIFIER_OPTIONS.items() if value == method), "Otsu"))
+        path = selected.get("model_path")
+        if path:
+            self.model_folder = Path(path).parent
+        self.model_info.set(str(self.model_folder) if self.model_folder else
+                            "Elegí una comparación para usar un clasificador.")
+
+    def change_classifier(self) -> None:
+        method = CLASSIFIER_OPTIONS[self.classification_var.get()]
+        self.cfg["classification"] = {"method": method}
+        if method != "otsu" and self.model_folder:
+            self.cfg["classification"]["model_path"] = str(self.model_folder / f"{method}.json")
+        self.update_diff()
+        if method == "otsu" or self.model_folder:
+            self.request_compute()
+
+    def choose_model_folder(self) -> None:
+        from tkinter import filedialog
+        folder = filedialog.askdirectory(title="Carpeta con glcm.json y glcm_wavelets.json",
+                                         initialdir=str(Path(self.cfg["_output_dir"]) / "wavelet_comparison"))
+        if folder:
+            path = Path(folder)
+            if not all((path / f"{m}.json").is_file() for m in ("glcm", "glcm_wavelets")):
+                messagebox.showerror("Carpeta inválida", "La carpeta debe contener glcm.json y glcm_wavelets.json.")
+                return
+            self.model_folder = path
+            self.model_info.set(str(path))
+            self.change_classifier()
+
+    def compare_wavelets(self) -> None:
+        cfg = self.write_run_config()
+        output = Path(self.cfg["_output_dir"]) / "wavelet_comparison" / datetime.now().strftime("%Y%m%d-%H%M%S")
+        script_path = forms.ROOT / "scripts" / "explore" / "compare_wavelets.py"
+        def finished(code):
+            if code == 0:
+                self.model_folder = output
+                self.model_info.set(str(output))
+                self.change_classifier()
+                import pandas as pd
+                summary = pd.read_csv(output / "summary.csv").set_index("method")
+                messagebox.showinfo("Comparación terminada", "Dice medio por paciente\n" +
+                    "\n".join(f"{label}: {summary.loc[m, 'mean']:.3f}" for label, m in
+                              (("Otsu", "otsu"), ("GLCM", "glcm"), ("GLCM + wavelets", "glcm_wavelets"))) +
+                    f"\n\nTablas y modelos en {output}")
+        self.app.start_task(Task("wavelets", "Comparando Otsu, GLCM y wavelets…",
+            [console_python(), str(script_path), "--config", str(cfg), "--output", str(output)],
+            owner="lab", on_done=finished))
 
     def apply_preset(self) -> None:
         try:
@@ -254,6 +326,13 @@ class LabMode(ttk.Frame):
             self.refresh_cases()
 
     def save_config(self) -> None:
+        classification = self.cfg.get("classification", {})
+        if classification.get("method", "otsu") != "otsu" and not classification.get("model_path"):
+            messagebox.showerror("Falta el modelo", "Ejecutá la comparación o elegí su carpeta antes de guardar.")
+            return
+        if classification.get("method", "otsu") != "otsu" and self.cfg.get("detection", {}).get("enabled"):
+            messagebox.showerror("Métodos incompatibles", "Elegí Otsu sin detector experimental para guardar el clasificador.")
+            return
         path = filedialog.asksaveasfilename(title="Guardar configuración", initialdir=str(forms.LAB_CONFIG.parent),
                                             initialfile=f"lab_{datetime.now():%Y%m%d-%H%M}.yaml",
                                             defaultextension=".yaml", filetypes=(("YAML", "*.yaml"),))

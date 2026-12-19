@@ -34,7 +34,7 @@ from psib.core.data_io import iter_case_slices
 from psib.core.metrics import dice_score, iou_score, reference_coverage
 from psib.core.preprocessing import normalize_slice_hu, prepare_enhanced_slice
 from psib.core.segmentation import _validate_settings, segment_slice
-from psib.final.pipeline import ensure_final_config
+from psib.final.pipeline import ensure_final_config, predict_slice
 from scripts.final.select_slices_2d import selection_file, selection_scope
 
 
@@ -284,7 +284,7 @@ def run_experiment(config_path, run_id, sweep=False, *, predictor=None):
                 image = prepare_image(hu, cfg, liver_mask=liver)
                 # Final method = segment the prepared image (same as psib.final.pipeline.predict_slice).
                 prediction = (predictor(hu, liver, spacing) if custom_predictor
-                              else segment_slice(image, liver, settings))
+                              else predict_slice(hu, liver, cfg, settings, spacing))
                 rows.append(slice_row(cid, case_id, k, prediction, reference))
                 if whole_volumes:   # thousands of slices: tables only
                     continue

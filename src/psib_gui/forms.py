@@ -315,6 +315,7 @@ def apply_preset(cfg: Mapping, name: str, presets_dir: Path = PRESETS_DIR,
         final = final_cfg if final_cfg is not None else yaml.safe_load(FINAL_CONFIG.read_text(encoding="utf-8"))
         result = deep_merge(cfg, {key: final[key] for key in ("preprocessing", "segmentation") if key in final})
         result["detection"] = {**dict(result.get("detection", {})), "enabled": False}
+        result["classification"] = {"method": "otsu"}
         result["edge_analysis"] = {**dict(result.get("edge_analysis", {})), "operator": "none"}
         return result
     if name.startswith("default"):
@@ -369,6 +370,14 @@ def method_summary(cfg: Mapping) -> tuple[list[str], list[str]]:
     lines.append(f"Morfología: {', '.join(steps) or 'ninguna'} · {seg.get('footprint', 'disk')} r = {seg.get('radius', 2)}")
     lines.append(f"Área mínima: {seg.get('min_area', 10)} px · todo dentro del hígado de referencia")
     warnings = []
+    classification = cfg.get("classification", {})
+    if classification.get("method", "otsu") != "otsu":
+        label = {"glcm": "Otsu + regresión logística con GLCM",
+                 "glcm_wavelets": "Otsu + regresión logística con GLCM y wavelets"}.get(
+                     classification.get("method"), classification.get("method"))
+        lines.append(f"Clasificación: {label}")
+        if not classification.get("model_path") or not Path(classification["model_path"]).is_file():
+            warnings.append("Falta el modelo entrenado de clasificación.")
     detection = cfg.get("detection", {})
     if detection.get("enabled"):
         warnings.append(f"Esta configuración activa un detector experimental ({detection.get('method')}). "
@@ -447,7 +456,7 @@ def save_lab_config(cfg: Mapping, path: Path, final_config: Path = FINAL_CONFIG)
     except ValueError:  # different drive on Windows
         parent = str(final_config)
     sections = {key: copy.deepcopy(cfg[key]) for key in
-                ("preprocessing", "segmentation", "edge_analysis", "detection", "local_pipeline") if key in cfg}
+                ("preprocessing", "segmentation", "edge_analysis", "detection", "local_pipeline", "classification") if key in cfg}
     document = {"extends": parent, **sections}
     path.parent.mkdir(parents=True, exist_ok=True)
     header = (f"# Configuración guardada desde el Laboratorio ({datetime.now():%Y-%m-%d %H:%M}).\n"

@@ -89,7 +89,7 @@ def resolve_configuration(run_dir: Path, configuration_id: str) -> tuple[str, di
 def build_predictor(cfg, settings, predictor_spec=None):
     """Final pipeline predictor, or one built from a lab spec ("module.function", args)."""
     if predictor_spec is None:
-        return lambda hu, liver, spacing: predict_slice(hu, liver, cfg, settings)
+        return lambda hu, liver, spacing: predict_slice(hu, liver, cfg, settings, spacing)
     dotted, args = predictor_spec
     module, name = dotted.rsplit(".", 1)
     return getattr(importlib.import_module(module), name)(*args)

@@ -28,7 +28,7 @@ def gray_for_stage(key: str, image: np.ndarray | None, liver: np.ndarray, info: 
     """Grayscale [0, 1] image shown for one stage."""
     if image is None:
         return np.zeros(liver.shape, dtype=np.float32)
-    if key in ("hu", "result"):
+    if key in ("hu", "result", "classification"):
         low, high = DISPLAY_HU
         return np.clip((np.asarray(image, np.float32) - low) / (high - low), 0, 1)
     if key == "edges" and not (info or {}).get("skipped", False):
@@ -77,7 +77,7 @@ def stage_rgb(stage, liver: np.ndarray, reference: np.ndarray | None, *, show_re
     layers = []
     if stage.key == "threshold" and show_prediction:
         layers.append((stage.mask, RAW_MASK, "fill"))
-    elif stage.key == "morphology" and show_prediction:
+    elif stage.key in ("morphology", "classification") and show_prediction:
         layers.append((stage.mask, PREDICTION, "fill"))
     elif stage.key == "detector" and show_prediction:
         layers.append((stage.mask, CANDIDATES, "edge"))
