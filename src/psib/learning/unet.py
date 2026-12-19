@@ -37,6 +37,6 @@ def masked_loss(logits, target, valid):
     weights = valid.float()
     bce = (F.binary_cross_entropy_with_logits(logits, target.float(), reduction='none') * weights).sum() / weights.sum().clamp_min(1)
     prob, truth = logits.sigmoid()*weights, target.float()*weights
-    axes = (1, 2)
+    axes = tuple(range(1, logits.ndim))
     dice = (2*(prob*truth).sum(axes)+1) / (prob.sum(axes)+truth.sum(axes)+1)
     return bce + (1-dice).mean()

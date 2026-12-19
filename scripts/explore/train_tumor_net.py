@@ -15,13 +15,19 @@ import torch
 from torch.nn import functional as F
 from psib.learning.data import Case, source_records, prepare_case, sample_patch, native_probability, file_hash
 from psib.learning.unet import UNet, masked_loss
+from psib.learning.inference import predict_patches, checkpoint_inference
+from psib.learning.selection import THRESHOLDS, select_threshold
+from psib.learning.sampling import BalancedSampler, attach_native_components
 from psib.core.data_io import load_segmentation, case_geometry, _pairs
 from psib.explore.glcm_classifier import lesion_masks, scoped_scores
 
 
 def identity():
     paths=[Path(__file__),Path(__file__).resolve().parents[2]/'src/psib/learning/data.py',
-           Path(__file__).resolve().parents[2]/'src/psib/learning/unet.py']
+           Path(__file__).resolve().parents[2]/'src/psib/learning/unet.py',
+           Path(__file__).resolve().parents[2]/'src/psib/learning/inference.py',
+           Path(__file__).resolve().parents[2]/'src/psib/learning/selection.py',
+           Path(__file__).resolve().parents[2]/'src/psib/learning/sampling.py']
     return hashlib.sha256(''.join(file_hash(p) for p in paths).encode()).hexdigest()
 
 
@@ -67,7 +73,12 @@ def validate_split(train, val, available):
 
 
 @torch.no_grad()
-def predict(model,case,device,batch=4):
+def predict(model,case,device,batch=4,inference=None):
+    inference=inference or {'mode':'whole'}
+    if inference['mode']=='patch':
+        return predict_patches(model,case,device,size=inference['size'],batch=batch,overlap=inference.get('overlap',.5))
+    if inference['mode']!='whole':
+        raise ValueError('Unknown inference mode')
     model.eval()
     result=np.zeros(case.ct.shape,dtype=np.float32)
     zs=case.liver_z
@@ -81,10 +92,10 @@ def predict(model,case,device,batch=4):
     return result
 
 
-def score_cases(model, cases, manifest, device, thresholds, output=None):
+def score_cases(model, cases, manifest, device, thresholds, output=None, inference=None):
     rows=[]
     for cid,case in cases.items():
-        prob=native_probability(predict(model,case,device),case.meta)
+        prob=native_probability(predict(model,case,device,inference=inference),case.meta)
         labels=load_segmentation(cid,manifest['data_dir'])
         scope=lesion_masks(labels,case.meta['spacing'])
         for threshold in thresholds:
@@ -114,6 +125,18 @@ def train(args):
     val_cases={c:Case(Path(args.cache)/f'case_{c:03d}') for c in args.val}
     if not any(len(c.positive_z) for c in train_cases.values()):
         raise ValueError('No eligible training lesions')
+    sampler=None
+    if args.sampling=='balanced':
+        if not args.fold_manifest:
+            raise ValueError('Balanced sampling requires the verified patient manifest')
+        cohort=json.loads(Path(args.fold_manifest).read_text())
+        records={r['case_id']:r for r in cohort['patients']}
+        for cid,case in train_cases.items():
+            record=records[cid]
+            if [r['sha256'] for r in manifest['sources'][str(cid)]] != [record['ct_sha256'],record['label_sha256']]:
+                raise ValueError('Sampling manifest source identity mismatch')
+            attach_native_components(case,load_segmentation(cid,manifest['data_dir']),record['lesions'])
+        sampler=BalancedSampler(train_cases)
     model=UNet(args.width).to(args.device)
     optimizer=torch.optim.AdamW(model.parameters(),lr=args.lr,weight_decay=1e-4)
     out.mkdir(parents=True)
@@ -122,30 +145,34 @@ def train(args):
             'code_sha256':identity(),'manifest_sha256':file_hash(Path(args.cache)/'manifest.json'),
             'torch_version':str(torch.__version__),'parameters':sum(p.numel() for p in model.parameters())}
     (out/'run.json').write_text(json.dumps(config,indent=2))
+    inference=dict(mode=args.inference,size=args.patch,overlap=.5)
     best=-1.; history=[]; t=time.monotonic()
     for epoch in range(1,args.epochs+1):
         model.train(); losses=[]
         for _ in range(args.steps):
-            patches=[sample_patch(train_cases[int(rng.choice(args.train))],rng,args.patch) for _ in range(args.batch)]
+            patches=[sampler.patch2d(rng,args.patch) if sampler else sample_patch(train_cases[int(rng.choice(args.train))],rng,args.patch) for _ in range(args.batch)]
             x,y,valid=[torch.from_numpy(np.stack(v)).to(args.device) for v in zip(*patches)]
             optimizer.zero_grad(set_to_none=True)
             loss=masked_loss(model(x),y,valid)
             loss.backward(); torch.nn.utils.clip_grad_norm_(model.parameters(),5)
             optimizer.step(); losses.append(float(loss.detach()))
         row=dict(epoch=epoch,loss=float(np.mean(losses)),seconds=time.monotonic()-t)
+        if sampler:
+            row['sampling_counts']=dict(sampler.counts)
         print(json.dumps(row),flush=True)
         if epoch%args.validate_every==0 or epoch==args.epochs:
-            frame=score_cases(model,val_cases,manifest,args.device,[.3,.4,.5,.6,.7])
-            means=frame.groupby('threshold').dice.mean()
-            threshold=float(means.idxmax()); dice=float(means.max())
+            frame=score_cases(model,val_cases,manifest,args.device,THRESHOLDS,inference=inference)
+            threshold,dice,recall=select_threshold(frame)
             row.update(validation_dice=dice,threshold=threshold)
             frame.to_csv(out/f'validation_epoch_{epoch:03d}.csv',index=False)
+            checkpoint=dict(state_dict=model.state_dict(),width=args.width,threshold=threshold,
+                training_ids=args.train,validation_ids=args.val,epoch=epoch,validation_dice=dice,
+                validation_recall=recall,inference=inference,threshold_grid=THRESHOLDS,
+                sources=manifest['sources'],spacing_xy=manifest['spacing_xy'],code_sha256=identity(),
+                initialization='random; no pretrained weights',seed=args.seed)
+            torch.save(checkpoint,out/f'epoch_{epoch:03d}.pt')
             if dice>best:
                 best=dice
-                checkpoint=dict(state_dict=model.state_dict(),width=args.width,threshold=threshold,
-                    training_ids=args.train,validation_ids=args.val,epoch=epoch,validation_dice=dice,
-                    sources=manifest['sources'],spacing_xy=manifest['spacing_xy'],code_sha256=identity(),
-                    initialization='random; no pretrained weights',seed=args.seed)
                 torch.save(checkpoint,out/'best.pt')
             print(f'Validation mean Dice {dice:.5f} at threshold {threshold}; best {best:.5f}',flush=True)
         history.append(row)
@@ -174,7 +201,7 @@ def evaluate(args):
     out.mkdir(parents=True)
     model=UNet(checkpoint['width']).to(args.device); model.load_state_dict(checkpoint['state_dict'])
     cases={c:Case(Path(args.cache)/f'case_{c:03d}') for c in selected}
-    frame=score_cases(model,cases,manifest,args.device,[checkpoint['threshold']],out)
+    frame=score_cases(model,cases,manifest,args.device,[checkpoint['threshold']],out,inference=checkpoint_inference(checkpoint))
     frame.to_csv(out/'per_patient.csv',index=False)
     summary=dict(evaluation='development' if args.development else 'independent test',patients=selected,
                  mean_patient_dice=float(frame.dice.mean()),
@@ -203,6 +230,9 @@ def main():
     parser.add_argument('--epochs',type=int,default=40)
     parser.add_argument('--steps',type=int,default=50)
     parser.add_argument('--batch',type=int,default=8)
+    parser.add_argument('--sampling',choices=['legacy','balanced'],default='legacy')
+    parser.add_argument('--fold-manifest')
+    parser.add_argument('--inference',choices=['whole','patch'],default='patch')
     parser.add_argument('--patch',type=int,default=96)
     parser.add_argument('--width',type=int,default=12)
     parser.add_argument('--lr',type=float,default=.001)

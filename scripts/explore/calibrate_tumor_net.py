@@ -6,6 +6,8 @@ from pathlib import Path
 import numpy as np
 import torch
 from train_tumor_net import Case, UNet, score_cases, file_hash
+from psib.learning.inference import checkpoint_inference
+from psib.learning.selection import THRESHOLDS, select_threshold
 
 
 def main():
@@ -37,16 +39,12 @@ def main():
     output.mkdir(parents=True)
     model=UNet(checkpoint['width']);model.load_state_dict(checkpoint['state_dict'])
     cases={c:Case(Path(args.cache)/f'case_{c:03d}') for c in ids}
-    thresholds=np.round(np.arange(.1,.901,.05),2).tolist()
-    frame=score_cases(model,cases,manifest,'cpu',thresholds)
+    thresholds=THRESHOLDS
+    frame=score_cases(model,cases,manifest,'cpu',thresholds,inference=checkpoint_inference(checkpoint))
     frame.to_csv(output/'validation_thresholds.csv',index=False)
-    means=frame.groupby('threshold')[['dice','recall']].mean()
-    candidates=means[means.recall>=args.min_recall]
-    if candidates.empty:
-        raise ValueError('No tested threshold meets the coverage floor; no calibrated checkpoint saved')
-    threshold=float(candidates.dice.idxmax())
-    checkpoint.update(threshold=threshold,validation_dice=float(means.loc[threshold,'dice']),
-                      validation_recall=float(means.loc[threshold,'recall']),
+    threshold,dice,recall=select_threshold(frame,args.min_recall)
+    checkpoint.update(threshold=threshold,validation_dice=dice,
+                      validation_recall=recall,
                       calibration=dict(source_checkpoint_sha256=file_hash(args.checkpoint),
                                        minimum_recall=args.min_recall,threshold_grid=thresholds))
     torch.save(checkpoint,output/'calibrated.pt')
