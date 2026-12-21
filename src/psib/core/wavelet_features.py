@@ -4,7 +4,7 @@ from __future__ import annotations
 import numpy as np
 from scipy import ndimage
 
-from psib.explore.glcm_features import _box_sums, window_pixels, texture_image
+from psib.core.glcm_features import _box_sums, window_pixels, texture_image
 
 WAVELET_NAMES = tuple(f"haar_{direction}_level{level}" for level in (1, 2)
                       for direction in ("horizontal", "vertical", "diagonal"))

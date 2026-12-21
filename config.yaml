@@ -6,7 +6,7 @@ output_dir: results
 
 selection:            # casos y cortes a evaluar
   scope: sample       # sample: muestra 2D; all: todos los casos y cortes con hígado (= run_tpi.py --all)
-  n_cases: 131
+  n_cases: 131        # no puede superar los casos de data_dir (Selected_database: 21; Task03_Liver: 131)
   slices_per_case: 5
   seed: 2026
   slice_strategy: stratified

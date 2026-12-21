@@ -1,9 +1,10 @@
 """The final 2D method of the TPI, in one place.
 
 HU window → smoothing → (optional enhancement) → threshold (Otsu, darker class)
-→ opening, closing, hole filling and minimum area, all inside the liver ROI.
-Every final script (2D run, compression, reconstruction, 3D) predicts through
-``predict_slice`` unless the lab passes its own predictor.
+→ opening, closing, hole filling and minimum area, all inside the liver ROI. With
+``classification.method`` a trained model then keeps or rejects each component.
+The 2D run and the 3D analysis predict through ``predict_slice`` unless the lab passes
+its own predictor; compression and reconstruction use the threshold method only.
 """
 from __future__ import annotations
 
@@ -12,6 +13,7 @@ from functools import lru_cache
 
 import numpy as np
 
+from psib.core.component_classifier import effective_baseline, load_model, predict_classified
 from psib.core.preprocessing import prepare_enhanced_slice
 from psib.core.segmentation import segment_slice
 
@@ -48,19 +50,17 @@ def predict_slice(hu: np.ndarray, liver: np.ndarray, cfg: Mapping[str, Any],
     path = classification.get("model_path")
     if not path:
         raise ValueError("Primero ejecutá la comparación wavelet y guardá una configuración con el modelo.")
-    from psib.explore.wavelet_classifier import predict_classified
     bundle = _classification_bundle(str(path))
     if bundle["method"] != method:
         raise ValueError("El modelo guardado no corresponde al método de clasificación elegido.")
-    expected = {key: cfg.get(key, {}) for key in ("preprocessing", "segmentation")}
-    if bundle["baseline_config"] != expected:
+    used = {**cfg, "segmentation": settings} if settings is not None else cfg
+    if effective_baseline(bundle["baseline_config"]) != effective_baseline(used):
         raise ValueError("El modelo fue entrenado con otra configuración de Otsu. Repetí la comparación.")
     return predict_classified(hu, liver, spacing, baseline, bundle)
 
 
 @lru_cache(maxsize=8)
 def _classification_bundle(path: str):
-    from psib.explore.wavelet_classifier import load_model
     return load_model(path)
 
 

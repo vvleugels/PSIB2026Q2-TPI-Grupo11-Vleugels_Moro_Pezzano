@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 import json
 import os
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -448,7 +449,7 @@ def save_lab_config(cfg: Mapping, path: Path, final_config: Path = FINAL_CONFIG)
     """Save what was tested in the lab as a new YAML that extends the final config.
 
     Only the method sections are written; data and output folders keep coming from
-    ``config.yaml``. The final flow never changes unless this file is chosen in its Método step.
+    ``config.yaml``. A trained classifier is copied to ``<name>.model.json``. The final flow never changes unless this file is chosen in its Método step.
     """
     path = Path(path)
     try:
@@ -457,8 +458,17 @@ def save_lab_config(cfg: Mapping, path: Path, final_config: Path = FINAL_CONFIG)
         parent = str(final_config)
     sections = {key: copy.deepcopy(cfg[key]) for key in
                 ("preprocessing", "segmentation", "edge_analysis", "detection", "local_pipeline", "classification") if key in cfg}
-    document = {"extends": parent, **sections}
     path.parent.mkdir(parents=True, exist_ok=True)
+    classification = sections.get("classification", {})
+    if classification.get("method", "otsu") == "otsu":
+        classification.pop("model_path", None)
+    elif classification.get("model_path"):
+        # Keep the trained model beside the YAML, with a relative path: both can be shared.
+        source, model = Path(classification["model_path"]), path.with_suffix(".model.json")
+        if source.resolve() != model.resolve():
+            shutil.copyfile(source, model)
+        classification["model_path"] = model.name
+    document = {"extends": parent, **sections}
     header = (f"# Configuración guardada desde el Laboratorio ({datetime.now():%Y-%m-%d %H:%M}).\n"
               "# Para usarla en el flujo final, elegila en el paso «Método».\n")
     path.write_text(header + yaml.safe_dump(document, sort_keys=False, allow_unicode=True), encoding="utf-8")

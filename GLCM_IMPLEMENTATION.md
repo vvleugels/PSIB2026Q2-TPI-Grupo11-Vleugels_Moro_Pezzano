@@ -5,6 +5,8 @@ El clasificador trabaja sobre la máscara del método final, dentro de la másca
 - **Aditiva** (secciones siguientes, comandos `freeze` / `local-volumes` / `test`): agrega regiones y no elimina ningún píxel del resultado original.
 - **Con descarte de componentes** (sección [Ronda 2](#ronda-2-21-pacientes-y-descarte-de-componentes), comandos `freeze-best` / `test-sample`): además puede eliminar componentes enteros del resultado base que un segundo modelo considera falsos positivos. Es la variante que ganó en desarrollo y la evaluada en la prueba de 30 pacientes.
 
+Este documento describe ese estudio, que se corre por consola con `scripts/explore/glcm_classifier.py`. El clasificador que se elige en la GUI y en el flujo final (Otsu + GLCM, con o sin wavelets) es otro modelo, entrenado con `scripts/explore/compare_wavelets.py`: ver [Relación con el clasificador del flujo final](#relación-con-el-clasificador-del-flujo-final).
+
 En ambas, los tumores de referencia menores de 10 mm se ignoran al entrenar y puntuar, nunca se etiquetan como tejido sano. No se filtran las predicciones por diámetro.
 
 ## Instalación y pruebas
@@ -80,7 +82,7 @@ Corrida `glcm_20261203_v2`: nueve pacientes, 80 lesiones elegibles y 58 lesiones
 
 Se alcanza el criterio observado de aumentar ambas medias, pero el cambio es pequeño. El intervalo bootstrap pareado del cambio en Dice es [-0.00239, 0.00810], compatible con ausencia de mejora. No se recuperaron lesiones adicionales por el criterio de cualquier solapamiento: ambos métodos detectaron 78/80; las lesiones con cobertura de al menos 50% aumentaron de 59 a 60. Estos resultados siguen siendo de desarrollo, porque los parámetros se seleccionaron con pacientes locales.
 
-El informe está en `results/glcm_classifier/glcm_20261203_v2/local_volumes/intensity_glcm/report.md`, con intervalos y subgrupos en `summary.json`. El bundle entrenado con los nueve pacientes está en `results/glcm_classifier/glcm_20261203_v2/bundle.json`. Usar ese archivo con el comando `test` anterior en la otra PC. Esa evaluación independiente está pendiente. El flujo base sigue disponible; el clasificador se ejecuta explícitamente mediante estos comandos.
+El informe está en `results/glcm_classifier/glcm_20261203_v2/local_volumes/intensity_glcm/report.md`, con intervalos y subgrupos en `summary.json`. El bundle entrenado con los nueve pacientes está en `results/glcm_classifier/glcm_20261203_v2/bundle.json`. Su evaluación independiente no se hizo: la ronda 2 reemplazó a esta variante. Como `results/` no se versiona, estos archivos están solo en la PC donde se corrió.
 
 Validación de implementación (en ese momento): 183 pruebas del repositorio pasaban, incluyendo el flujo sintético completo, exclusión por paciente, umbral de referencia de 10 mm y preservación de detecciones originales. Las máscaras guardadas de los nueve volúmenes también se verificaron para confirmar que preservan todos los vóxeles del método base.
 
@@ -157,4 +159,19 @@ El Dice 2D es más alto que el 3D porque excluye los cortes sin tumor, donde el 
 
 Después de `dev2` se integraron en el mismo script la selección de cortes por lesión, el tope de 12 000 muestras por paciente, los desplazamientos GLCM en mm y la huella de caché que incluye el código. Una corrida nueva recalcula todas las cachés y puede no reproducir exactamente estos números; los resultados guardados de `dev2` siguen siendo los de referencia.
 
-Validación de implementación: 189 pruebas del repositorio pasan.
+El 21 de diciembre de 2026 las funciones GLCM pasaron a `src/psib/core/glcm_features.py` y las de componentes a `src/psib/core/component_classifier.py`, sin cambiar los cálculos; los imports anteriores siguen funcionando. La huella del código cambió, así que las cachés de `dev2` se recalculan si se vuelve a correr.
+
+Validación de implementación: 199 pruebas del repositorio pasan.
+
+## Relación con el clasificador del flujo final
+
+| | Estudio GLCM (`dev2`, variante `reject`) | Flujo final (`glcm`, `glcm_wavelets`) |
+| --- | --- | --- |
+| Script | `glcm_classifier.py` | `compare_wavelets.py` |
+| Acción | Descarta componentes de Otsu | Descarta componentes de Otsu |
+| Características | 14, con soporte 3D (cortes vecinos) | 13 sin soporte 3D; con wavelets, 19 |
+| Tumores < 10 mm | Se ignoran al entrenar y puntuar | También se ignoran en la comparación; las métricas del flujo final sí los cuentan |
+| Evaluación | 30 pacientes no vistos, volumen completo: Dice 3D 0.302 → 0.419 | 21 pacientes, dejando uno afuera, cortes seleccionados: 0.370 → 0.494 (GLCM) y 0.510 (con wavelets) |
+| Uso en la GUI | No | Sí |
+
+Los dos resultados no se pueden comparar entre sí: cambian los pacientes, los cortes y la forma de medir. Detalle del segundo en [documentation.md](documentation.md) y [README.md](README.md).

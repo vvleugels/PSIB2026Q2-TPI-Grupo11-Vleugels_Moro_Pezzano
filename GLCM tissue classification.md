@@ -1,3 +1,5 @@
+> **Nota (21 de diciembre de 2026).** Este es el plan original (nueve pacientes, solo adiciones) y se conserva como registro. Lo que se implementó y sus resultados están en [GLCM_IMPLEMENTATION.md](GLCM_IMPLEMENTATION.md): la base pasó a 21 pacientes y la variante elegida descarta componentes, en lugar de solo agregar regiones.
+
 Improve segmentation of liver tumors at least 10 mm in diameter using a small supervised classifier with local GLCM texture and intensity features. Tumors below 10 mm are outside the classification focus. Preserve the current predictions and add tumor regions within the supplied liver mask. Success requires better target-tumor coverage and mean per-patient Dice than the unchanged baseline.
 
 # In scope

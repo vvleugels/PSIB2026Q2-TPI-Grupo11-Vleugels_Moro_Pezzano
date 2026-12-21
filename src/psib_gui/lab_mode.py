@@ -243,9 +243,9 @@ class LabMode(ttk.Frame):
         method = selected.get("method", "otsu")
         self.classification_var.set(next((label for label, value in CLASSIFIER_OPTIONS.items() if value == method), "Otsu"))
         path = selected.get("model_path")
-        if path:
+        if path and Path(path).name == f"{method}.json":   # a comparison folder holds one file per method
             self.model_folder = Path(path).parent
-        self.model_info.set(str(self.model_folder) if self.model_folder else
+        self.model_info.set(str(path) if path else str(self.model_folder) if self.model_folder else
                             "Elegí una comparación para usar un clasificador.")
 
     def change_classifier(self) -> None:
@@ -343,7 +343,11 @@ class LabMode(ttk.Frame):
                                             defaultextension=".yaml", filetypes=(("YAML", "*.yaml"),))
         if not path:
             return
-        saved = forms.save_lab_config(self.cfg, Path(path))
+        try:
+            saved = forms.save_lab_config(self.cfg, Path(path))
+        except OSError as exc:   # e.g. the trained model was deleted
+            messagebox.showerror("No se pudo guardar", str(exc))
+            return
         self.log.append(f"Configuración guardada en {saved}")
         note = ("\n\nAtención: usa un detector experimental, así que el flujo final no la va a aceptar; "
                 "sirve para las herramientas del laboratorio." if self.cfg.get("detection", {}).get("enabled") else

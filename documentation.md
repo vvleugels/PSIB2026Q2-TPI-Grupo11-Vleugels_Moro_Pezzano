@@ -1,24 +1,5 @@
 # Guía técnica de la entrega
 
-## Clasificación con características wavelet
-
-El Laboratorio ofrece un selector entre Otsu, Otsu con regresión logística y
-GLCM, y Otsu con regresión logística, GLCM y wavelets. Otsu genera componentes 2D
-que el modelo conserva o descarta. Las wavelets aportan energía local de detalles en
-dos escalas y tres orientaciones. Se calcula sobre la ventana HU, sin etiquetas
-tumorales como entrada. El clasificador usa también intensidad, forma y GLCM.
-
-**Comparar Dice y entrenar modelos** evalúa los tres métodos sobre los mismos
-cortes piloto de los pacientes de desarrollo. Cada paciente se evalúa con modelos
-entrenados sin sus datos. Se guardan `summary.csv`, `per_case.csv`, `glcm.json`
-y `glcm_wavelets.json` en `results/wavelet_comparison/`. Los modelos JSON se ajustan
-con todos los pacientes de desarrollo para su uso posterior. La comparación es
-exploratoria y una evaluación independiente requiere pacientes nuevos.
-
-Elegí un método y usá **Guardar como configuración…**. En el Flujo Final, abrí
-**Método → Usar otra configuración…** y elegí el YAML. Si cambiás el preprocesamiento
-o la segmentación base, repetí la comparación. Conservá los JSON en su ubicación.
-
 ## Alcance y flujo de datos
 
 Consultar el [README](README.md) para instalar, preparar los datos y ejecutar
@@ -29,13 +10,53 @@ segmenta intensidades dentro de la ROI hepática conocida.
 
 El orden principal es: carga de configuración → selección de pacientes y
 cortes → recorte hepático → ventana HU → suavizado → realce opcional →
-segmentación → morfología → máscaras, figuras y evaluación.
+segmentación → morfología → clasificador de componentes opcional → máscaras,
+figuras y evaluación.
 
-La configuración final es Otsu sin CLAHE, sobre 131 pacientes y hasta cinco
-cortes por paciente. El muestreo depende de las referencias y no constituye
-un muestreo ciego. La prueba en los 131 pacientes fue realizada en otra
-computadora, según lo informado por el equipo; el repositorio no contiene sus
-resultados. El ajuste previo utilizó diez pacientes del mismo conjunto.
+La configuración final es Otsu sin CLAHE, con hasta cinco cortes por paciente.
+El muestreo depende de las referencias y no constituye un muestreo ciego;
+`--all` lo evita y evalúa todos los cortes con hígado. El ajuste de Otsu utilizó
+diez pacientes y el del clasificador 21, todos del mismo conjunto de 131. El
+repositorio no contiene resultados.
+
+## Clasificación con GLCM y wavelets
+
+`classification.method` admite `otsu` (sin clasificador, valor por defecto),
+`glcm` y `glcm_wavelets`. Los dos últimos requieren `classification.model_path`,
+el JSON de un modelo entrenado; su ruta relativa se resuelve respecto del YAML.
+
+1. Otsu y la morfología generan componentes 2D (conectividad 8) en cada corte.
+2. Cada componente se describe con 13 características de intensidad, forma y
+   textura GLCM. `glcm_wavelets` suma 6: la energía media de los detalles Haar
+   no decimados en dos escalas y tres orientaciones.
+3. Una regresión logística balanceada, con las características estandarizadas,
+   da la probabilidad de tumor. Se conserva el componente si llega a 0,5.
+
+Todo se calcula sobre la TC y la máscara hepática, sin etiquetas tumorales. El
+clasificador solo descarta componentes enteros: no recupera un tumor que Otsu no
+marcó. El mismo esquema podría usar como generador de candidatos la salida de una
+red neuronal; eso no está implementado.
+
+**Compatibilidad del modelo.** El JSON guarda la configuración de Otsu con la que
+se entrenó. Al predecir se comparan solo los parámetros que cambian la máscara
+(`effective_baseline`): los de métodos apagados, como los de CLAHE, no cuentan.
+Si difieren, la corrida se detiene y hay que repetir la comparación.
+
+**Comparación.** `compare_wavelets.py`, o el botón **Comparar Dice y entrenar
+modelos** del Laboratorio, evalúa los tres métodos en los mismos cortes dejando
+afuera un paciente por vez. Guarda `summary.csv`, `per_case.csv`, `glcm.json` y
+`glcm_wavelets.json` en `results/wavelet_comparison/`; los JSON se ajustan con
+todos los pacientes, para uso posterior. Los tumores menores de 10 mm se ignoran
+al entrenar y puntuar, pero las métricas del flujo final sí los cuentan. Es exploratoria: una evaluación
+independiente requiere pacientes nuevos. Los resultados están en el
+[README](README.md).
+
+**Tiempos medidos por corte:** Otsu 0,04 s, wavelets 0,19 s y GLCM 1,87 s. La GLCM
+domina porque se calcula en una ventana alrededor de cada píxel del hígado.
+
+**Límite.** El clasificador actúa en `run_segmentation.py`, `run_tpi.py` y
+`evaluate_morphology_3d.py`. `run_compression.py` y `run_reconstruction.py`
+segmentan con Otsu solo, aunque la configuración pida el clasificador.
 
 ## Entradas, configuración y presets
 
@@ -54,15 +75,21 @@ agrega lo exploratorio: CLAHE, `edge_analysis`, umbral global/estadístico,
 el laboratorio de la GUI también usan `extends`. El flujo final rechaza una
 configuración con `detection.enabled: true` (`ExperimentalConfigError`).
 
+`config/explore/mejor Dice.yaml` es el flujo final con Otsu + GLCM + wavelets y
+usa el modelo `mejor Dice.model.json`, a su lado. Al guardar una configuración
+desde el laboratorio, el modelo elegido se copia igual, como `<nombre>.model.json`.
+
 `selection.case_ids` permite fijar IDs y prevalece sobre `n_cases`. El archivo
 final no contiene esa lista. `slices_per_case` admite 3–5. La estrategia
 `stratified` busca distintos tamaños tumorales y un corte negativo, con
 separación física mínima; los roles que no puedan completarse se informan.
 
-`run_tpi.py` genera nuevamente la selección antes de segmentar. Por compatibilidad,
-si `data_dir` no tiene pares, busca en `data/Selected_database`; esa carpeta no
-se entrega y no altera el requisito de cantidad de pacientes. Los demás flujos
-utilizan la ruta configurada. No se proporciona ni se copia ningún dataset.
+`run_tpi.py` genera nuevamente la selección antes de segmentar. `config.yaml`
+apunta a `data/Selected_database` (21 casos) pero pide `n_cases: 131`: sin `--all`
+la selección falla por falta de casos (alternativas en el README). Si `data_dir`
+no tiene pares, `run_tpi.py` usa `data/Selected_database` y ajusta la cantidad a
+los casos disponibles. Los demás scripts utilizan la ruta configurada. El
+repositorio no incluye ningún dataset.
 
 Los recursos de `config/explore/presets/` se distribuyen con el código:
 
@@ -95,7 +122,7 @@ viejas `scripts/<nombre>.py` siguen funcionando como atajos a las nuevas.
 | --- | --- |
 | `run_tpi.py` | Selecciona cortes y ejecuta el flujo principal con un ID temporal nuevo; `--all` evalúa todos los casos y todos los cortes con hígado, sin selección. |
 | `select_slices_2d.py` | Genera la selección estratificada (lee cada máscara una sola vez); `--all` lista todos los cortes con hígado en `selected_all_liver_slices.csv`. |
-| `run_segmentation.py` | Segmenta una selección existente con el método final; `--run-id` obligatorio. |
+| `run_segmentation.py` | Segmenta una selección existente con el método final y, si la configuración lo pide, el clasificador; `--run-id` obligatorio. |
 | `analyze_lesion_sizes_2d.py` | Cobertura y Dice por lesión de tumores medianos y grandes de una corrida 2D. |
 | `extract_features.py` | Geometría y GLCM en regiones de referencia; `--levels 8 16 32` evalúa sensibilidad a cuantización. |
 | `analyze_morphology_3d.py` | Volumen, componentes y diámetros de las máscaras de referencia de los casos seleccionados. |
@@ -109,6 +136,9 @@ viejas `scripts/<nombre>.py` siguen funcionando como atajos a las nuevas.
 | --- | --- |
 | `run_segmentation_lab.py` | Segmentación con cualquier umbral, operador de bordes o detector; `--sweep` habilita el barrido básico de umbrales y morfología. |
 | `run_with_detector.py` | Corre compresión, reconstrucción o el análisis 3D con un detector experimental (`compression`, `reconstruction`, `morphology3d`). |
+| `compare_wavelets.py` | Compara Otsu, Otsu + GLCM y Otsu + GLCM + wavelets por paciente y guarda los modelos; `--quick` usa hasta 8 cortes por caso. |
+| `glcm_classifier.py` | Estudio GLCM con subcomandos (`build-devset`, `manifest`, `develop`, `freeze-best`, `test-sample`…); ver [GLCM_IMPLEMENTATION.md](GLCM_IMPLEMENTATION.md). |
+| `plot_glcm_audit.py` | Figuras de la auditoría de cobertura de una corrida de `glcm_classifier.py` (`--run-id`). |
 | `run_detection.py` | Detectores HU por histéresis/watershed; corrida individual, barrido y benchmark. El benchmark exige insumos adicionales. |
 | `run_local_segmentation.py` | Ejecuta un preset local o híbrido completo con `--config` y `--run-id`. |
 | `stages_cli.py` | Guarda como PNG la tira de etapas de un corte (`--case`, `--slice`). |
@@ -140,6 +170,11 @@ Las salidas se generan en `results/` y no se versionan:
   y figuras de contextualización: corresponden al inventario muestreado.
 - `segmentation/ID/`: configuración efectiva, identificación de variantes,
   máscaras, figuras y métricas por corte, por paciente y resumen.
+- `selected_all_liver_slices.csv`: lista de cortes del modo `--all`. Esas corridas
+  agregan `summary_tumor_slices.csv` y `metrics_per_case_tumor_slices.csv`, y no
+  guardan figuras ni máscaras por corte.
+- `wavelet_comparison/<fecha-hora>/`: tablas y modelos de `compare_wavelets.py`.
+- `glcm_classifier/<run-id>/`: corridas del estudio GLCM.
 - `features/`: geometría, texturas por región/paciente, diferencias pareadas y
   sensibilidad a niveles GLCM. Se calculan sobre máscaras de referencia.
 - `segmentation/ID/lesion_eval/`: correspondencias, sensibilidad y falsos
@@ -210,11 +245,12 @@ no confundir sus pérdidas con las del HU original ni con una adquisición clín
 
 - `core/`: lo que comparten ambos lados: configuración (con `extends`), carga
   de datos, preprocesamiento, umbral y morfología, métricas, características,
-  morfología 3D, dataset y serialización.
+  morfología 3D, dataset, serialización y el clasificador de componentes
+  (GLCM y wavelets) que el flujo final aplica si la configuración lo pide.
 - `final/`: el método elegido en un solo lugar (`pipeline.predict_slice`, que
-  usan la corrida 2D, el 3D, la compresión y la reconstrucción), el resumen de
+  usan la corrida 2D y el 3D), el resumen de
   corridas, la compresión y la reconstrucción.
-- `explore/`: detectores, segmentación local e híbrida, análisis de bordes,
+- `explore/`: detectores, segmentación local e híbrida, el estudio GLCM, análisis de bordes,
   evaluación por lesión, los *predictores* que el laboratorio pasa a los
   scripts finales y `stages.py`, el motor de etapas del laboratorio (cada
   imagen intermedia de un corte, con caché por etapa).
@@ -226,7 +262,8 @@ como alias. `src/psib_gui/` contiene la interfaz: la lógica sin Tk (`forms`,
 diagnósticos JSON de manera atómica y acepta valores NumPy.
 
 `tests/` conserva pruebas unitarias e integraciones sintéticas, incluidas
-segmentación local/híbrida, compresión y reconstrucción. Los fixtures versionados
+segmentación local/híbrida, wavelets, clasificador, compresión y reconstrucción.
+Los fixtures versionados
 son entradas de prueba, no resultados clínicos. La prueba de selección de entrega
 simula 131 pacientes para verificar que ninguno quede excluido por IDs fijos.
 

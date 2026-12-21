@@ -7,7 +7,7 @@ final_mask = baseline_mask ∪ cleaned_additions   (every baseline pixel survive
   least ``MIN_DIAMETER_MM``. Smaller reference lesions are *ignored* (never "healthy") in
   training targets and in the primary scores. The diameter is never a prediction feature
   and predictions are never filtered by size.
-* Features come from :mod:`psib.explore.glcm_features` and never see tumour labels.
+* Features come from :mod:`psib.core.glcm_features` and never see tumour labels.
 * The model is a StandardScaler + L2 logistic regression, stored as plain JSON numbers.
 """
 from __future__ import annotations
@@ -23,7 +23,9 @@ from scipy import ndimage
 from skimage.morphology import disk
 
 from psib.core.morphology3d import tumor_components_3d
-from psib.explore.glcm_features import FeatureConfig, local_glcm_features
+from psib.core.component_classifier import (COMPONENT_FEATURES, LinearModel, baseline_components,
+                                            component_features)
+from psib.core.glcm_features import FeatureConfig, local_glcm_features
 
 DEV_IDS = (3, 9, 57, 76, 94, 99, 101, 105, 117)   # first development round (nine patients)
 
@@ -47,10 +49,6 @@ FEATURE_SETS = {
     "intensity_rel_glcm": ("hu_rel", "local_mean_rel", "local_std_hu", "border_mm",
                            "contrast", "homogeneity", "energy", "correlation", "entropy"),
 }
-# Features of one baseline component (refine variant: keep or reject it).
-COMPONENT_FEATURES = ("log_area_mm2", "mean_hu", "std_hu", "mean_hu_rel", "mean_border_mm", "border_fraction",
-                      "eccentricity", "solidity", "contrast", "homogeneity", "energy", "correlation", "entropy",
-                      "support_3d")
 BUNDLE_SCHEMA = 1
 
 
@@ -153,60 +151,6 @@ def fuse(baseline: np.ndarray, probability: np.ndarray, liver: np.ndarray, valid
 # ---------------------------------------------------------------------------------------
 # Refine variant: reject false-positive baseline components (breaks "baseline survives")
 # ---------------------------------------------------------------------------------------
-def baseline_components(baseline: np.ndarray) -> tuple[np.ndarray, int]:
-    """8-connected components of a 2D baseline mask (same connectivity as the final method)."""
-    return ndimage.label(np.asarray(baseline, bool), structure=np.ones((3, 3), bool))
-
-
-def component_features(labels: np.ndarray, count: int, maps: Mapping[str, np.ndarray], spacing,
-                       neighbours: Sequence[np.ndarray | None] = ()) -> np.ndarray:
-    """One row per component (``COMPONENT_FEATURES`` order). ``maps`` are the full-size feature
-    maps of :func:`local_glcm_features`; ``neighbours`` are the baseline masks of slices z−1/z+1
-    (``None`` when that slice does not exist). No tumour label is used."""
-    from skimage.measure import regionprops
-    rows = np.full((count, len(COMPONENT_FEATURES)), np.nan)
-    if count == 0:
-        return rows
-    pixel_area = float(spacing[0]) * float(spacing[1])
-    edge_mm = 1.5 * float(np.mean(spacing[:2]))
-    index = np.arange(1, count + 1)
-
-    def mean_of(name):
-        values = np.nan_to_num(maps[name], nan=0.0)
-        finite = np.isfinite(maps[name])
-        totals = ndimage.sum(values, labels, index)
-        counts = ndimage.sum(finite, labels, index)
-        with np.errstate(invalid="ignore", divide="ignore"):
-            return np.asarray(totals) / np.asarray(counts)
-
-    areas = np.asarray(ndimage.sum(np.ones_like(labels), labels, index)) * pixel_area
-    hu_mean = mean_of("hu")
-    hu_sq = np.asarray(ndimage.sum(np.nan_to_num(maps["hu"]) ** 2, labels, index)) / np.maximum(areas / pixel_area, 1)
-    border = np.nan_to_num(maps["border_mm"], nan=0.0)
-    columns = {
-        "log_area_mm2": np.log10(np.maximum(areas, 1e-6)),
-        "mean_hu": hu_mean,
-        "std_hu": np.sqrt(np.maximum(hu_sq - hu_mean ** 2, 0.0)),
-        "mean_hu_rel": mean_of("hu_rel"),
-        "mean_border_mm": mean_of("border_mm"),
-        "border_fraction": np.asarray(ndimage.mean((labels > 0) & (border <= edge_mm), labels, index)),
-    }
-    for name in ("contrast", "homogeneity", "energy", "correlation", "entropy"):
-        columns[name] = mean_of(name)
-    shapes = {region.label: region for region in regionprops(labels)}
-    columns["eccentricity"] = np.array([shapes[i].eccentricity for i in index])
-    columns["solidity"] = np.array([shapes[i].solidity for i in index])
-    available = [n for n in neighbours if n is not None]
-    if available:
-        overlap = np.mean([np.asarray(ndimage.mean(np.asarray(n, bool), labels, index)) for n in available], axis=0)
-    else:
-        overlap = np.zeros(count)
-    columns["support_3d"] = overlap
-    for j, name in enumerate(COMPONENT_FEATURES):
-        rows[:, j] = columns[name]
-    return rows
-
-
 def component_labels(labels: np.ndarray, count: int, target: np.ndarray, ignore: np.ndarray) -> np.ndarray:
     """Training label per component: 1 = keep (≥ 50 % on tumour), 0 = reject (< 10 %), −1 = left
     out (in between, or lying more on ignored small lesions than on target lesions)."""
@@ -236,39 +180,6 @@ def refine(baseline: np.ndarray, labels: np.ndarray, keep_probability: np.ndarra
 # ---------------------------------------------------------------------------------------
 # Model (plain numbers, no pickle)
 # ---------------------------------------------------------------------------------------
-@dataclass
-class LinearModel:
-    feature_names: tuple[str, ...]
-    mean: np.ndarray
-    scale: np.ndarray
-    coef: np.ndarray
-    intercept: float
-
-    @classmethod
-    def fit(cls, X: np.ndarray, y: np.ndarray, feature_names: Sequence[str], C: float = 1.0,
-            sample_weight: np.ndarray | None = None) -> "LinearModel":
-        from sklearn.linear_model import LogisticRegression
-        from sklearn.preprocessing import StandardScaler
-        scaler = StandardScaler().fit(X)
-        classifier = LogisticRegression(C=C, class_weight="balanced", max_iter=2000)
-        classifier.fit(scaler.transform(X), y, sample_weight=sample_weight)
-        return cls(tuple(feature_names), scaler.mean_.copy(), scaler.scale_.copy(),
-                   classifier.coef_[0].copy(), float(classifier.intercept_[0]))
-
-    def probability(self, X: np.ndarray) -> np.ndarray:
-        z = ((np.asarray(X, float) - self.mean) / self.scale) @ self.coef + self.intercept
-        return 1.0 / (1.0 + np.exp(-np.clip(z, -60, 60)))
-
-    def to_dict(self) -> dict:
-        return {"feature_names": list(self.feature_names), "mean": self.mean.tolist(),
-                "scale": self.scale.tolist(), "coef": self.coef.tolist(), "intercept": self.intercept}
-
-    @classmethod
-    def from_dict(cls, data: Mapping) -> "LinearModel":
-        return cls(tuple(data["feature_names"]), np.asarray(data["mean"], float), np.asarray(data["scale"], float),
-                   np.asarray(data["coef"], float), float(data["intercept"]))
-
-
 def probability_map(features, model: LinearModel, liver: np.ndarray) -> np.ndarray:
     """Classifier probability for every valid liver pixel (NaN elsewhere: abstain)."""
     result = np.full(liver.shape, np.nan)

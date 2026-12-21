@@ -39,7 +39,7 @@ from psib.core.data_io import case_geometry, iter_case_slices, list_cases, load_
 from psib.core.preprocessing import prepare_enhanced_slice
 from psib.core.segmentation import _CONNECTIVITY, _validate_settings, compute_threshold
 from psib.explore import glcm_classifier as gc
-from psib.explore.glcm_features import FEATURE_NAMES, FeatureConfig, local_glcm_features
+from psib.core.glcm_features import FEATURE_NAMES, FeatureConfig, local_glcm_features
 
 DEV_DATA = ROOT / "data" / "Selected_database"
 OUTPUT = ROOT / "results" / "glcm_classifier"
@@ -63,7 +63,7 @@ def source_identity(case, data_dir) -> list[dict]:
 
 
 def code_identity() -> str:
-    paths = [Path(__file__), ROOT / "src/psib/explore/glcm_features.py",
+    paths = [Path(__file__), ROOT / "src/psib/core/glcm_features.py", ROOT / "src/psib/core/component_classifier.py",
              ROOT / "src/psib/explore/glcm_classifier.py",
              ROOT / "src/psib/core/preprocessing.py", ROOT / "src/psib/core/segmentation.py",
              ROOT / "src/psib/core/data_io.py", ROOT / "src/psib/core/morphology3d.py"]

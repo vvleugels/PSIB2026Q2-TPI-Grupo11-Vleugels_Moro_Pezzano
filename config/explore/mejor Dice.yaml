@@ -1,4 +1,4 @@
-# Configuración guardada desde el Laboratorio (2026-12-19 18:52).
+# Configuración guardada desde el Laboratorio (2026-12-21 18:51).
 # Para usarla en el flujo final, elegila en el paso «Método».
 extends: ../../config.yaml
 preprocessing:
@@ -29,10 +29,12 @@ edge_analysis:
   operator: none
   sharpen_alpha: 0.5
 detection:
-  enabled: true
+  enabled: false
   method: local_growth
   high: 2.0
   polarity: dark
   context: true
   refinement: 2.0
-local_pipeline: configured
+classification:
+  method: glcm_wavelets
+  model_path: mejor Dice.model.json

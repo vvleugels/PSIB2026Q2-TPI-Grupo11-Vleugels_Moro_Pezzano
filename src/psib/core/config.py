@@ -34,6 +34,10 @@ def _load_raw(path: Path, seen: tuple = ()) -> dict[str, Any]:
         if key in config:
             value = Path(config[key]).expanduser()
             config[key] = str((value if value.is_absolute() else path.parent / value).resolve())
+    classification = config.get("classification")
+    if isinstance(classification, dict) and classification.get("model_path"):
+        value = Path(classification["model_path"]).expanduser()
+        classification["model_path"] = str((value if value.is_absolute() else path.parent / value).resolve())
     parent = config.pop("extends", None)
     if parent:
         base = _load_raw((path.parent / parent).resolve(), seen + (path,))
@@ -46,7 +50,7 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
 
     A config may start with ``extends: ../../config.yaml`` to inherit everything
     from another file and override only some keys (the lab configs do this).
-    Relative data/output paths are resolved against the file that defines them.
+    Relative data/output/model paths are resolved against the file that defines them.
     The returned mapping includes ``_root`` and ``_output_dir`` absolute paths.
     """
     config_path = Path(path).expanduser().resolve() if path else Path(__file__).resolve().parents[3] / "config.yaml"

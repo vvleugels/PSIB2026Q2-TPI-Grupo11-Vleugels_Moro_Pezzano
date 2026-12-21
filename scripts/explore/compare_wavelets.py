@@ -17,8 +17,8 @@ import pandas as pd
 from psib.core.config import load_config
 from psib.core.data_io import load_segmentation, iter_case_slices
 from psib.explore import glcm_classifier as gc
-from psib.explore.glcm_features import FeatureConfig
-from psib.explore.wavelet_classifier import component_data, fit_model, apply_model
+from psib.core.component_classifier import component_data, fit_model
+from psib.core.glcm_features import FeatureConfig
 from psib.final.pipeline import predict_slice
 from scripts.explore.glcm_classifier import select_target_slices, CONTROL_SLICES, SEED
 
