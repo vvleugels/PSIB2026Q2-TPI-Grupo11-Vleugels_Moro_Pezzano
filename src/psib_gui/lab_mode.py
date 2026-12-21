@@ -136,6 +136,9 @@ class LabMode(ttk.Frame):
             values=tuple(CLASSIFIER_OPTIONS), state="readonly")
         self.classification_combo.pack(fill="x", pady=2)
         self.classification_combo.bind("<<ComboboxSelected>>", lambda _e: self.change_classifier())
+        self.comparison_speed = tk.StringVar(value="Rápida (hasta 8 cortes por caso)")
+        ttk.Combobox(classifier.body, textvariable=self.comparison_speed, state="readonly",
+                     values=("Rápida (hasta 8 cortes por caso)", "Completa (más cortes)")).pack(fill="x", pady=2)
         ttk.Button(classifier.body, text="Comparar Dice y entrenar modelos", style="Primary.TButton",
                    command=self.compare_wavelets).pack(fill="x", pady=3)
         ttk.Button(classifier.body, text="Elegir carpeta de comparación…", style="Compact.TButton",
@@ -282,8 +285,10 @@ class LabMode(ttk.Frame):
                     "\n".join(f"{label}: {summary.loc[m, 'mean']:.3f}" for label, m in
                               (("Otsu", "otsu"), ("GLCM", "glcm"), ("GLCM + wavelets", "glcm_wavelets"))) +
                     f"\n\nTablas y modelos en {output}")
-        self.app.start_task(Task("wavelets", "Comparando Otsu, GLCM y wavelets…",
-            [console_python(), str(script_path), "--config", str(cfg), "--output", str(output)],
+        args = [console_python(), str(script_path), "--config", str(cfg), "--output", str(output)]
+        if self.comparison_speed.get().startswith("Rápida"):
+            args.append("--quick")
+        self.app.start_task(Task("wavelets", "Comparando Otsu, GLCM y wavelets…", args,
             owner="lab", on_done=finished))
 
     def apply_preset(self) -> None:

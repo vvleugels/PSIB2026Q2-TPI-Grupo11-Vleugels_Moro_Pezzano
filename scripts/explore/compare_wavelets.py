@@ -23,7 +23,7 @@ from psib.final.pipeline import predict_slice
 from scripts.explore.glcm_classifier import select_target_slices, CONTROL_SLICES, SEED
 
 
-def compare(config_path, output):
+def compare(config_path, output, *, quick=False):
     cfg = load_config(config_path)
     cfg.pop("classification", None)  # Always compare against the unclassified Otsu baseline.
     if cfg.get("detection", {}).get("enabled") or cfg.get("segmentation", {}).get("method") != "otsu":
@@ -45,13 +45,21 @@ def compare(config_path, output):
         from psib.core.data_io import case_geometry
         _, spacing = case_geometry(case, data)
         masks = gc.lesion_masks(labels, spacing)
-        picks = select_target_slices(masks.target)
+        if quick:
+            # Keep a spread of axial positions for a fast preliminary comparison.
+            target_z = np.flatnonzero(masks.target.any(axis=(0, 1)))
+            picks = target_z[np.linspace(0, len(target_z) - 1, min(5, len(target_z))).round().astype(int)].tolist() \
+                if len(target_z) else []
+        else:
+            picks = select_target_slices(masks.target)
         controls = np.flatnonzero((labels > 0).any(axis=(0, 1)) & ~masks.target.any(axis=(0, 1)))
         rng = np.random.default_rng(SEED + case)
         if len(controls):
-            picks = sorted(set(picks) | set(rng.choice(controls, min(CONTROL_SLICES, len(controls)), replace=False)))
+            n_controls = 3 if quick else CONTROL_SLICES
+            picks = sorted(set(picks) | set(rng.choice(controls, min(n_controls, len(controls)), replace=False)))
         items = []
-        for z, hu, seg, spacing in iter_case_slices(case, picks, data):
+        print(f"Caso {case:03d}: procesando {len(picks)} cortes", flush=True)
+        for i, (z, hu, seg, spacing) in enumerate(iter_case_slices(case, picks, data), 1):
             liver = seg > 0
             base = predict_slice(hu, liver, cfg)
             components, X = component_data(hu, liver, spacing, base, feature_cfg)
@@ -63,6 +71,7 @@ def compare(config_path, output):
             sizes = np.bincount(labels_flat, weights=(~ignore).ravel(), minlength=n)[1:]
             hits = np.bincount(labels_flat, weights=target.ravel(), minlength=n)[1:]
             items.append((X, y, sizes, hits, int(target.sum())))
+            print(f"  Corte {i}/{len(picks)} listo", flush=True)
         patients[case] = items
         print(f"Características del caso {case:03d} listas", flush=True)
     rows = []
@@ -93,7 +102,7 @@ def compare(config_path, output):
     frame.groupby("method", sort=False).dice.agg(["mean", "std", "count"]).to_csv(output / "summary.csv")
     # Refit for later inference. These bundles are not used for the held-out scores above.
     for method in ("glcm", "glcm_wavelets"):
-        bundle = {"schema": 1, "method": method, "feature_config": feature_cfg.to_dict(),
+        bundle = {"schema": 1, "method": method, "feature_config": feature_cfg.to_dict(), "quick": quick,
                   "baseline_config": {k: cfg[k] for k in ("preprocessing", "segmentation")},
                   "development_ids": ids, **train(ids, method)}
         (output / f"{method}.json").write_text(json.dumps(bundle, indent=2), encoding="utf-8")
@@ -106,10 +115,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=ROOT / "config.yaml")
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--quick", action="store_true", help="Comparación preliminar con hasta 8 cortes por paciente")
     args = parser.parse_args()
     cfg = load_config(args.config)
     output = args.output or Path(cfg["_output_dir"]) / "wavelet_comparison" / datetime.now().strftime("%Y%m%d-%H%M%S")
-    compare(args.config, output)
+    compare(args.config, output, quick=args.quick)
 
 
 if __name__ == "__main__":

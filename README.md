@@ -3,6 +3,9 @@
 ### Comparar Otsu, GLCM y wavelets
 
 En la GUI, abrí **Laboratorio → Método de clasificación → Comparar Dice y entrenar modelos**.
+Podés elegir **Rápida** (hasta 5 cortes con tumor objetivo y 3 de control por caso)
+o **Completa** (más cortes). La rápida sirve para una primera exploración y puede
+dar resultados distintos. El registro indica el avance por corte.
 La comparación usa los mismos cortes y pacientes para Otsu, Otsu con regresión logística
 GLCM y Otsu con regresión logística GLCM y wavelets. Cada paciente se evalúa con un modelo
 entrenado sin sus datos. Las tablas y modelos quedan en `results/wavelet_comparison/`.
